@@ -634,7 +634,11 @@ function score3(f){
   if(f.relLow!=null) s += 0.5*(1.5 - Math.max(-2, Math.min(4, f.relLow)));
   // Floor not learned yet: measure the low point from the Tone 1 height instead. 6+ st under Tone 1 leans
   // Tone 3, only 3-5 st under leans Tone 2. Same weight and span as the relLow term (floor ≈ Tone 1 - 7).
-  else if(f.relLowHi!=null) s += 0.5*(-5.5 - Math.max(-9, Math.min(-3, f.relLowHi)));
+  else if(f.relLowHi!=null && !(f.hiN>=3)) s += 0.5*(-5.5 - Math.max(-9, Math.min(-3, f.relLowHi)));
+  // Tone 1 height solid (3+ samples): counts whether the floor is known or not. 5+ st under Tone 1 leans
+  // Tone 3 (log3: every Tone 3 low point -5.2..-7.7, Tone 2s -3.3..-5.0). Kept at 0.5: a creaky, badly
+  // tracked Tone 2 (红, -6.6) flips to Tone 3 above ~0.6.
+  if(f.relLowHi!=null && f.hiN>=3) s += 0.5*(-5 - Math.max(-8, Math.min(-3, f.relLowHi)));
   if(f.relDur!=null) s += 0.6*(Math.min(1.6, f.relDur) - 1.05);
   return s;
 }
@@ -715,7 +719,7 @@ function classify(all){
   const hi = hiLevel();
   const feats = {minPos, maxPos, down, up, lowFrac, creak, relLow: floor!=null ? mn-floor : null, relDur, relStart,
                  relSpkLow: known ? mn-spkLow : null,
-                 relLowHi: hi!=null ? mn-hi : null, relStartHi: hi!=null ? start-hi : null};
+                 relLowHi: hi!=null ? mn-hi : null, relStartHi: hi!=null ? start-hi : null, hiN: hiHist.length};
   const {tone, s3, alt, ambiguous} = decideTone({...feats, range, dur});
   const tgt = (state==='play' && game) ? currentTarget() : null;
   if(tone===1 && tgt && tgt.tone===1){ hiHist.push(median(wv)); if(hiHist.length>10) hiHist.shift(); }
@@ -724,7 +728,7 @@ function classify(all){
 }
 // The tone decision, from the features only, so a copied recognition log can be replayed through it.
 // Besides the tone it says whether the call was a close one (ambiguous) and the runner-up tone (alt).
-const RULE_TH = () => ({flat:cfg.flat, rise2:2.0, rise08:0.8, fall4:-2.0});
+const RULE_TH = () => ({flat:cfg.flat, rise2:2.0, rise08:0.8, fall4:-2.0, hiSplit:-2, low3:-5});
 function decideTone(f){
   const th=RULE_TH(), {tone, s3} = decideCore(f, th);
   const {range, up, down, minPos, maxPos, creak} = f, d=up-down;
@@ -745,11 +749,27 @@ function decideTone(f){
       if(t2!==tone){ alt=t2; break; }
     }
   }
+  // Near the Tone 1 height splits: start within 0.5 st of -2 (1/4 vs 2/3 group), or a low-group low point
+  // within 0.5 st of -5 (2 vs 3).
+  if(alt==null && f.hiN>=3 && f.relStartHi!=null){
+    if(Math.abs(f.relStartHi-th.hiSplit) <= 0.5){
+      const t2 = decideCore(f, {...th, hiSplit: f.relStartHi>=th.hiSplit ? f.relStartHi+1e-3 : f.relStartHi}).tone;
+      if(t2!==tone) alt=t2;
+    } else if(f.relStartHi < th.hiSplit && f.relLowHi!=null && Math.abs(f.relLowHi-th.low3) <= 0.5 && (tone===2 || tone===3))
+      alt = tone===3 ? 2 : 3;
+  }
   return {tone, s3, alt, ambiguous: alt!=null};
 }
 function decideCore(f, th){
-  const {range, dur, minPos, maxPos, down, up, lowFrac, creak, relStart, relSpkLow, relStartHi} = f;
+  const {range, dur, minPos, maxPos, down, up, lowFrac, creak, relStart, relSpkLow, relStartHi, relLowHi} = f;
   const known = relStart!=null;
+  // Tone 1 height solid (3+ samples): where the syllable starts against it splits the tones in two groups
+  // (log3: Tone 1/4 start -1.0..+1.6 st from it, Tone 2/3 at -2.8..-7.5). High start: Tone 1 or 4 only;
+  // low start: Tone 2 or 3 only, a low point 5+ st under Tone 1 leaning Tone 3. The shape rules still pick
+  // within the group.
+  const hiOK = f.hiN>=3 && relStartHi!=null;
+  const lo = hiOK && relStartHi < th.hiSplit, hi = hiOK && !lo;
+  const lo3 = lo && relLowHi!=null && relLowHi <= th.low3;
   // Range not learned yet but Tone 1 height known: a small movement starting near Tone 1 height is a Tone 1
   // (log: 山, range 2.24, down 2.12, up 0.7 at the start of a game was heard as Tone 3).
   const nearHi = !known && relStartHi!=null && relStartHi >= -1.5 && range < 2.5 && creak < 0.3;
@@ -770,14 +790,14 @@ function decideCore(f, th){
     else if(fastFall) tone = (known && relStart <= -2) ? 3 : 4;
     // Little change but low in the voice: a half Tone 3, not a Tone 1 (Tone 1 is the high tone). Logged
     // Tone 1s start -1.2..+0.9 st from the middle of the voice, Tone 3s -3.3..-4.1.
-    else tone = (known && relStart <= -2.5) ? 3 : 1;
+    else tone = lo ? (lo3 ? 3 : 2) : (known && relStart <= -2.5) ? 3 : 1;
   } else if(up-down >= th.rise2 && down < 1.5 && creak < 0.3){
     // Ends 2+ st higher than it starts (end - start = up - down): Tone 2. In the logs Tone 3 never changed
     // more than ~1.7 st from start to end (雨 -1.6, 好 -1.1, 水 +1.5), Tone 2 rose up to 5.6 st.
     // Not when it first dips 1.5+ st (a full Tone 3 dips deep, logged Tone 2s at most 0.86 st) or is very
     // creaky (the Tone 3 low part may be missing).
     tone = 2;
-  } else if(up-down <= th.fall4 && up < 1.0 && !(known && relStart <= -2)){
+  } else if(up-down <= th.fall4 && up < 1.0 && !(known && relStart <= -2) && !lo){
     // Ends 2+ st lower than it starts: Tone 4. Not when it starts far down in the voice (no room for a
     // Tone 4 fall there: a Tone 3 said without the rise).
     tone = 4;
@@ -808,18 +828,18 @@ function decideCore(f, th){
       // Sags a little and comes back to about where it started: a Tone 1 (log: 星, 0.56 st dip, ends only
       // 0.8 st above the start). Tone 2 ends clearly higher (logged: 1.4 st or more). Low in the voice: Tone 3.
       tone = (known && relStart <= -2.5) ? 3 : 1;
-    } else if(up-down >= th.rise08 && down < 3.0 && up >= 1.5 && creak < 0.2){
+    } else if(up-down >= th.rise08 && down < 3.0 && up >= 1.5 && creak < 0.2 && !lo3){
       // Check-mark shape, small or big: a dip, then a rise that ends clearly (0.8+ st) above the start:
       // Tone 2, wherever the turn comes (logs: 门 0.91/2.03 turning at 47%, 学 0.73/1.80; big check marks
       // like 云/门 with a deeper dip were read as Tone 3). In all logs no Tone 3 ended 0.8+ st above its
       // start without heavy creak: 雨 1.61/1.71 (+0.1 st), 你/雨/水 end lower; 水 +1.5 and 草 have 31-47% creak.
       tone = 2;
-    } else if(up >= 1.8 && up > down && down < 1.6 && minPos < 0.4 && creak < 0.15){
+    } else if(up >= 1.8 && up > down && down < 1.6 && minPos < 0.4 && creak < 0.15 && !lo3){
       // Turns early and rises more than it dipped, ending above the start: Tone 2 (logs: 羊 1.45/1.95,
       // 鱼 1.14/2.46 st dip/rise, turning at 30-35%). Tone 3 turns later and moves less; a deep dip
       // (1.6+ st) is left to the score, as a full Tone 3 dips deep.
       tone = 2;
-    } else if(down < 1.0 && up >= Math.max(2.0, (creak < 0.15 ? 2 : 3)*down) && creak < 0.3){
+    } else if(down < 1.0 && up >= Math.max(2.0, (creak < 0.15 ? 2 : 3)*down) && creak < 0.3 && !lo3){
       // With almost no creak a rise of twice the dip is enough (log: 门 0.91/2.03 st, turning at 47%).
       // Barely dips, then rises a lot: Tone 2, wherever the turn comes. A Tone 2 often stays level for a while
       // and rises only at the end; the late low point and long low stretch made the Tone 3 score pick it
@@ -827,7 +847,7 @@ function decideCore(f, th){
       // dip first (雨 3.1 st) or rise only ~1.5 st (雨, 水). Heavy creak is left to the score: there the
       // Tone 3 low part may simply be missing.
       tone = 2;
-    } else if(down < 0.6 && minPos < 0.3 && creak < 0.4){
+    } else if(down < 0.6 && minPos < 0.3 && creak < 0.4 && !lo3){
       // rises from the start with no real dip: Tone 3 always drops first. Not when much of the syllable
       // was creaky (no pitch): then its low part is simply missing and the Tone 3 score below decides.
       tone = 2;
@@ -836,6 +856,11 @@ function decideCore(f, th){
       tone = s3 > 0.3 ? 3 : 2;
     }
   }
+  // Any other rule that left its group: a fall from a low start is a Tone 3 said without the rise, a level
+  // low syllable goes by its low point; a dip-rise from a high start is a Tone 1 (small) or Tone 4 (falls).
+  if(lo && tone===4) tone = 3;
+  else if(lo && tone===1) tone = lo3 ? 3 : 2;
+  else if(hi && (tone===2 || tone===3)){ tone = down-up >= 1.0 ? 4 : 1; s3 = null; }
   return {tone, s3};
 }
 

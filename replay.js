@@ -2,7 +2,8 @@
 //   node replay.js log1.json [log2.json ...] [--old index.before.html] [--new index.html]
 // Each log is the JSON from "Copy recognition log". Logs made before hiLevel existed have no relLowHi /
 // relStartHi in feats: they are rebuilt here the way the game does it (median pitch of syllables wanted and
-// heard as Tone 1, last 10, 2+ needed), from the logged absolute pitch (st0, stMin, contour).
+// heard as Tone 1, last 10, 2+ needed), from the logged absolute pitch (st0, stMin, contour). Logs that have
+// relLowHi but no hiN are taken as having 3+ Tone 1 samples.
 const fs = require('fs');
 
 const args = process.argv.slice(2), logs = [];
@@ -53,7 +54,12 @@ for (const file of logs) {
       const hi = hiHist.length >= 2 ? median(hiHist) : null;
       f.relLowHi = hi != null && e.stMin != null ? e.stMin - hi : null;
       f.relStartHi = hi != null && e.stMin != null ? e.stMin + f.down - hi : null;
+      f.hiN = hiHist.length;
       rebuilt++;
+    } else if (!('hiN' in e.feats)) {
+      // logged relLowHi but no sample count (log made between the two changes): hiLevel needs 2+ samples to
+      // be logged at all; assume it was solid (3+) by then
+      f.hiN = f.relLowHi != null ? 3 : 0;
     }
     const o = decOld({ ...e.feats, range: e.range, dur: e.dur }).tone;
     const r = decNew(f), nw = r.tone;
