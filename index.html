@@ -203,7 +203,7 @@ const I18N = {
     sEnd:'음절이 끝났다고 보는 멈춤 길이 (ms)',
     sLenient:'초보자 관대 판정 (애매하게 들리면 목표 성조로 인정)',
     sUpload:'인식 기록 익명 전송',
-    hudOk:'✓ 맞아요!', hudTry:'다시 읽어 보세요', hudNext:'다음:',
+    hudOk:'✓ 맞아요!', hudTry:'다시 읽어 보세요', hudNext:'다음:', hudMiss:'다음 글자로 넘어가요',
     menuPrivacy:'인식을 개선하기 위해 인식 기록을 익명으로 수집해요 (녹음은 포함되지 않아요). 설정에서 끌 수 있어요.',
     tip:'소리 크기가 아니라 음높이의 모양으로 판별해요. 1성은 높고 평평하게, 2성은 올라가게, 3성은 내려갔다 올라오게, 4성은 높은 데서 뚝 떨어지게 말하세요. 주변 소음에 맞춰 기준이 자동으로 조정돼요. 음량 막대의 검은 선을 넘으면 목소리로 인식해요.',
     toneName:n=>`${n}성`,
@@ -271,7 +271,7 @@ const I18N = {
     sEnd:'Pause that ends a syllable (ms)',
     sLenient:'Beginner leniency (an unclear tone counts as the target tone)',
     sUpload:'Send recognition logs anonymously',
-    hudOk:'✓ Correct!', hudTry:'Try again', hudNext:'Next:',
+    hudOk:'✓ Correct!', hudTry:'Try again', hudNext:'Next:', hudMiss:'Next word',
     menuPrivacy:'To improve recognition, recognition logs are collected anonymously (no audio recordings). You can turn this off in the settings.',
     tip:'Detection uses the shape of your pitch, not loudness. Tone 1: high and level. Tone 2: rising. Tone 3: dips low, then rises. Tone 4: falls sharply from high. The threshold adapts to background noise automatically; anything past the black line on the level bar counts as voice.',
     toneName:n=>`Tone ${n}`,
@@ -365,7 +365,9 @@ const CF = '"PingFang SC","Microsoft YaHei","Noto Sans SC","Apple SD Gothic Neo"
 // v3h = v3g + a full V shape also counts on Tone 3 cards (lenient3:"low" / "v")
 // v3i = v3h + ambiguous Tone 1s teach the Tone 1 height too; "no pitch" shows "Try again" and logs more;
 //       creaky syllables with only 2-3 pitched frames are classified (fewPitch)
-const APP_VERSION = "v3i";
+// v3i2 = v3i + a wrong answer in range does not move the fish (the same card can be read again); right after a
+//       card is missed nothing is judged for 0.8 s (ignored:"cooldown") and the bar says "Next word"
+const APP_VERSION = "v3i2";
 // Where the recognition log of each game is sent (Google Apps Script web app URL, ends in /exec).
 // While it is not an https:// address nothing is sent.
 const LOG_URL = "https://script.google.com/macros/s/AKfycbyf8HQvV4mMb5x-WWOCm2TqMXNlyHWIBGnKH30d9ozhTLjKRKvAMhAzcTMeck7MnibRPw/exec";
@@ -665,7 +667,7 @@ function logNoReaction(pts){
   if(state!=='play' || !pts.length) return;
   const dur=pts[pts.length-1].t-pts[0].t+16;
   if(dur<120) return;
-  game.hud={kind:'bad', t0:game.t, until:game.t+0.8};
+  if(!(game.t < (game.coolUntil||0))) game.hud={kind:'bad', t0:game.t, until:game.t+0.8};   // (keeps "Next word" right after a miss)
   const tgt = readNow() ? currentTarget() : hudTarget();   // the card being read (or previewed)
   const P=pts.filter(p=>p.st!=null), hi=hiLevel();
   const stMean = P.length ? mean(P.map(p=>p.st)) : null;
@@ -1231,6 +1233,12 @@ function applyTone(tone, source, info){
   // ("Next:": the next card is not lit yet, or the current one was already answered).
   const early = state==='play' && !readNow();
   const card = state==='play' ? (early ? hudTarget() : currentTarget()) : null;
+  // Right after a card was missed: nothing is judged (the player is often still re-reading the missed card,
+  // which would otherwise count for the next one). Logged as ignored:"cooldown" (heard:null, tone in cooldownHeard).
+  if(state==='play' && game.t < (game.coolUntil||0)){
+    if(source==='voice') logRec(null, info, 'cooldown', card, false, {cooldownHeard:tone});
+    return;
+  }
   // Beginner leniency: a close call whose runner-up is the card's tone counts as that tone
   let lenient=false, lenient3=false;   // lenient3: false, or which shape fitted ("low" / "v")
   if(card && source==='voice' && info && info.ambiguous && cfg.lenient && card.tone===info.alt) lenient=true;
@@ -1269,6 +1277,7 @@ function applyTone(tone, source, info){
       game.hud={kind:'bad', t0:game.t, until:game.t+0.8};   // orange "Try again" (never which tone was heard)
       // tutorial pause: a wrong tone doesn't move the fish, it just explains and waits for another try
       if(tut && tut.frozen){ coach(L().tutWrong(toneName(tone), toneName(tgt.tone), L().shape[tgt.tone]) + coachWord(tgt)); return; }
+      return;   // wrong in range: the fish does not move, the same card can be read again
     }
   }
 
@@ -1312,6 +1321,7 @@ function burst(x,y,color,n=14){
     game.particles.push({x,y,vx:Math.cos(a)*s,vy:Math.sin(a)*s,t:0,life:0.6+Math.random()*0.4,color}); }
 }
 
+const MISS_COOL_S = 0.8;   // after a missed card: no judging, "Next word" on the bar
 function update(dt){
   const g=game, b=g.bird;
   g.t+=dt;
@@ -1320,7 +1330,12 @@ function update(dt){
   // move answered while inside, or answered early for the next card (waits until the fish is past "after")
   if(b.queued && !fishInside() && (!b.queued.after || pastObs(b.queued.after))){ const q=b.queued; b.queued=null; doMove(q.tone, q.tgt); }
   const tgtNow=currentTarget();
-  if(tgtNow!==g.targetRef){ g.targetRef=tgtNow; if(tgtNow) replanFrom(tgtNow); }
+  if(tgtNow!==g.targetRef){
+    // the fish reached a card that was never answered (missed): "Next word" on the bar, nothing judged for a moment
+    const lost=g.targetRef;
+    if(lost && !lost.answered){ g.coolUntil=g.t+MISS_COOL_S; g.hud={kind:'miss', t0:g.t, until:g.t+MISS_COOL_S}; }
+    g.targetRef=tgtNow; if(tgtNow) replanFrom(tgtNow);
+  }
   // The target card "lights up" once it is fully on screen: that is the moment to read it
   if(tgtNow && tgtNow.litRem==null && tgtNow.x-g.dist <= W-tgtNow.w-10){
     tgtNow.litRem = remOf(tgtNow);
@@ -1554,6 +1569,9 @@ function drawHUD(){
     bg='#f08c00'; center=true;
     parts=[{text:L().hudTry, font:'bold '+f(17)+CF, color:'#fff'}];
     const s=g.t-h.t0; if(s<0.4) dx = 7*Math.sin(s*45)*(1-s/0.4);   // one quick left-right shake
+  } else if(h && h.kind==='miss'){
+    bg='#5f6b7a'; center=true;
+    parts=[{text:L().hudMiss, font:'bold '+f(17)+CF, color:'#fff'}];
   } else if(tgt){
     parts=cardParts(tgt); showBar=live; alpha = live ? 1 : 0.5;
   } else return;
