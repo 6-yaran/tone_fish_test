@@ -363,7 +363,9 @@ const CF = '"PingFang SC","Microsoft YaHei","Noto Sans SC","Apple SD Gothic Neo"
 //       previewed card counts (early:true); wrong is not judged (early:true, ignored:"early").
 // v3g = v3f + leniency for Tone 3 cards (half Tone 3 sitting low)
 // v3h = v3g + a full V shape also counts on Tone 3 cards (lenient3:"low" / "v")
-const APP_VERSION = "v3h";
+// v3i = v3h + ambiguous Tone 1s teach the Tone 1 height too; "no pitch" shows "Try again" and logs more;
+//       creaky syllables with only 2-3 pitched frames are classified (fewPitch)
+const APP_VERSION = "v3i";
 // Where the recognition log of each game is sent (Google Apps Script web app URL, ends in /exec).
 // While it is not an https:// address nothing is sent.
 const LOG_URL = "https://script.google.com/macros/s/AKfycbyf8HQvV4mMb5x-WWOCm2TqMXNlyHWIBGnKH30d9ozhTLjKRKvAMhAzcTMeck7MnibRPw/exec";
@@ -586,6 +588,7 @@ function logRec(heard, info, ignored, tgt, lenient, extra){
     e.contour=[]; for(let i=0;i<c.length;i+=step) e.contour.push(Math.round((c[Math.floor(i)]-c0)*10)/10);
     e.feats={}; for(const [k,v] of Object.entries(info.feats||{})) e.feats[k]=r2(v);
     if(info.vmask) e.vmask=info.vmask;
+    if(info.fewPitch) e.fewPitch=true;   // kept although only 2-3 frames had a pitch (creaky voice)
   }
   if(extra) Object.assign(e, extra);
   pushLog(e);
@@ -654,15 +657,24 @@ function finishSeg(){
   if(r){ lastContour=r; applyTone(r.tone,'voice',r); }
   else logNoReaction(seg.pts);
 }
-// Recognition log: a sound that was heard (voice for at least 150 ms) but gave too little pitch to pick a
-// tone, so the game did not react. Only the counts are kept, to see later how often this happens per tone.
+// A sound that was heard (voice above the gate for at least 120 ms) but gave too little pitch to pick a tone.
+// Not judged, not scored, the fish does not move; the bar shows the same orange "Try again" as a wrong answer.
+// Logged as ignored:"nopitch" with: pitched frames' mean frequency (hzPitched) and height against the Tone 1
+// level (relHi, st), voiced frames without a pitch (creakFrames) and the mean loudness (rmsMean).
 function logNoReaction(pts){
   if(state!=='play' || !pts.length) return;
   const dur=pts[pts.length-1].t-pts[0].t+16;
-  if(dur<150) return;
-  const tgt=currentTarget();
+  if(dur<120) return;
+  game.hud={kind:'bad', t0:game.t, until:game.t+0.8};
+  const tgt = readNow() ? currentTarget() : hudTarget();   // the card being read (or previewed)
+  const P=pts.filter(p=>p.st!=null), hi=hiLevel();
+  const stMean = P.length ? mean(P.map(p=>p.st)) : null;
   const e={ t:new Date().toISOString().slice(11,19), want:tgt?tgt.tone:null, word:tgt?tgt.word[0]:null, heard:null,
-            ignored:'nopitch', dur:Math.round(dur), frames:pts.length, pitched:pts.filter(p=>p.st!=null).length };
+            ignored:'nopitch', dur:Math.round(dur), frames:pts.length, pitched:P.length,
+            creakFrames:pts.length-P.length,
+            hzPitched: P.length ? Math.round(mean(P.map(p=>55*Math.pow(2, p.st/12)))*10)/10 : null,
+            relHi: stMean!=null && hi!=null ? r2(stMean-hi) : null,
+            rmsMean: Math.round(mean(pts.map(p=>p.rms ?? 0))*10000)/10000 };
   pushLog(e);
 }
 
@@ -796,7 +808,14 @@ function classify(all){
   // between the first and last clear-pitch frame: in the logs a short 学/看 with 6 pitched frames in a
   // row (96 ms) inside 166 ms of voice was dropped as noise by 4 ms. 5+ pitched frames are enough then.
   const pitchedN = pts.filter(p=>!p.filled).length, segDur = all[all.length-1].t - all[0].t + 16;
-  if(pitchedN<4 || segDur<cfg.minMs || (dur<cfg.minMs && pitchedN<5)) return null;
+  // Few pitched frames but a lot of voice (8+ voiced frames, only 2-3 with a pitch): usually a creaky Tone 3
+  // whose low part gives no pitch (sheet e3nvnqhx: 3 of 16 Tone 3 cards dropped as "no pitch", pitched 2-5
+  // of 9-13). Kept and classified as usual (gaps filled from the lower neighbour, creak counted); logged as
+  // fewPitch. 0-1 pitched frames is still "no pitch".
+  const pitchedAll = all.filter(p=>p.st!=null).length;
+  const fewPitch = all.length >= 8 && pitchedAll >= 2 && pitchedAll <= 3;
+  if(pts.length < 2 || segDur < cfg.minMs) return null;
+  if(!fewPitch && (pitchedN<4 || (dur<cfg.minMs && pitchedN<5))) return null;
   // 1. Drop weak frames at the start/end: the quiet, creaky end of Tone 4 gives the least reliable pitch
   const peak=Math.max(...pts.map(p=>p.rms ?? 1));
   let a=0, b=pts.length-1;
@@ -849,15 +868,22 @@ function classify(all){
   let {tone, s3, alt, ambiguous, longLow, fallRise} = decideTone({...feats, range, dur});
   const kv = knnVec(feats, mn), knn = ambiguous ? knnPick(toneBank, kv, tone, alt) : null;
   if(knn && knn.pick!==tone){ alt=tone; tone=knn.pick; }
-  const tgt = (state==='play' && game) ? currentTarget() : null;
+  // the card this syllable is for: the one in reading range, or (read early) the one the bar previews. Before
+  // v3i an early read of the next card taught the sample bank / Tone 1 height as if it were for the current,
+  // already answered card (sheet e3nvnqhx: 来 read early on a Tone 1 card's turn counted as a Tone 1 sample).
+  const tgt = (state==='play' && game) ? (readNow() ? currentTarget() : hudTarget()) : null;
   if(tgt && tone===tgt.tone && !ambiguous){ const B=toneBank[tone]; B.push(kv); if(B.length>8) B.shift(); }
-  if(tone===1 && !ambiguous && tgt && tgt.tone===1){
+  if(hiLearnOK(tone, ambiguous, tgt ? tgt.tone : null)){
     hiHist.push(median(wv)); if(hiHist.length>10) hiHist.shift();
     hiLev = hiStep(hiHist, hiLev);
   }
   rememberVoice(wv, dur);
-  return {tone, contour:wv, dur, range, hz, s3, alt, ambiguous, knn, longLow, fallRise, feats, vmask};
+  return {tone, contour:wv, dur, range, hz, s3, alt, ambiguous, knn, longLow, fallRise, fewPitch, feats, vmask};
 }
+// Which syllables teach the Tone 1 height (hiHist): heard as Tone 1 on a Tone 1 card, ambiguous ones too
+// (from v3c). sheet e3nvnqhx (v3h): most Tone 1s were ambiguous and hiHist stayed at 2-3 samples a whole
+// game. The 75th percentile and the 0.3 st step limit keep a stray low one from pulling it down.
+function hiLearnOK(tone, ambiguous, tgtTone){ return tone===1 && tgtTone===1; }
 // The tone decision, from the features only, so a copied recognition log can be replayed through it.
 // Besides the tone it says whether the call was a close one (ambiguous) and the runner-up tone (alt).
 const RULE_TH = () => ({flat:cfg.flat, rise2:2.0, rise08:0.8, fall4:-2.0, hiSplit:-2, low3:-5});
