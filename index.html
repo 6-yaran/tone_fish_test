@@ -361,8 +361,9 @@ const CF = '"PingFang SC","Microsoft YaHei","Noto Sans SC","Apple SD Gothic Neo"
 // v3e = v3d + "falls, then only partly rises → Tone 3" (fallRise)
 // v3f = v3e + the "Say" bar states (right / try again / next-card preview). Read early: right for the
 //       previewed card counts (early:true); wrong is not judged (early:true, ignored:"early").
-// v3g = v3f + leniency for Tone 3 cards (lenient3OK, lenient3:true)
-const APP_VERSION = "v3g";
+// v3g = v3f + leniency for Tone 3 cards (half Tone 3 sitting low)
+// v3h = v3g + a full V shape also counts on Tone 3 cards (lenient3:"low" / "v")
+const APP_VERSION = "v3h";
 // Where the recognition log of each game is sent (Google Apps Script web app URL, ends in /exec).
 // While it is not an https:// address nothing is sent.
 const LOG_URL = "https://script.google.com/macros/s/AKfycbyf8HQvV4mMb5x-WWOCm2TqMXNlyHWIBGnKH30d9ozhTLjKRKvAMhAzcTMeck7MnibRPw/exec";
@@ -1172,14 +1173,22 @@ function hudTarget(){
   return game.obs.slice(game.obs.indexOf(A)+1).find(o=>!o.passed) || null;
 }
 // Leniency for Tone 3 cards only (with the "beginner leniency" setting): a syllable heard as another tone
-// still counts as Tone 3 when it sat low (low point 3.5+ st and start 1.5+ st under Tone 1), did not end
-// much higher than it started (≤ 0.6 st) and rose little (≤ 1.3 st). The rules are not changed; the original
-// call stays in the log (heard) with lenient3:true. Not used while the Tone 1 height is unknown.
-// (sheet yhqnf6ex: half Tone 3s 小·草·小·好 heard as Tone 2)
-function lenient3OK(f){
-  return !!f && f.relLowHi!=null && f.relStartHi!=null && f.endRel!=null &&
-         f.relLowHi <= -3.5 && f.relStartHi <= -1.5 && f.endRel <= 0.6 && f.up <= 1.3;
+// still counts as Tone 3 when one of these shapes fits. The rules are not changed; the original call stays
+// in the log (heard) with lenient3:"low" or "v".
+//  low  sat low (low point 3.5+ st and start 1.5+ st under Tone 1), did not end much higher than it started
+//       (≤ 0.6 st) and rose little (≤ 1.3 st). Not used while the Tone 1 height is unknown.
+//       (sheet yhqnf6ex: half Tone 3s 小·草·小·好 heard as Tone 2)
+//  v    a full V: dips 0.5+ st, rises 0.8+ st, turns by 60%, ends at most 1.0 st above its start
+//       (sheet yhqnf6ex v3g: 你·你·狗 dip 0.55-0.81, rise 1.2-2.0, end +0.46..+0.86; its Tone 2s dip ≤ 0.46
+//       and end 1.6+ st higher)
+function lenient3Kind(f){
+  if(!f || f.endRel==null) return null;
+  if(f.relLowHi!=null && f.relStartHi!=null &&
+     f.relLowHi <= -3.5 && f.relStartHi <= -1.5 && f.endRel <= 0.6 && f.up <= 1.3) return 'low';
+  if(f.down >= 0.5 && f.up >= 0.8 && f.minPos <= 0.6 && f.endRel <= 1.0) return 'v';
+  return null;
 }
+const lenient3OK = f => lenient3Kind(f)!=null;
 // Can a card be read right now? Only the current target, once it has lit up, before it is answered.
 function readNow(){ const t=currentTarget(); return !!(t && t.litRem!=null && !t.answered); }
 
@@ -1200,10 +1209,10 @@ function applyTone(tone, source, info){
   const early = state==='play' && !readNow();
   const card = state==='play' ? (early ? hudTarget() : currentTarget()) : null;
   // Beginner leniency: a close call whose runner-up is the card's tone counts as that tone
-  let lenient=false, lenient3=false;
+  let lenient=false, lenient3=false;   // lenient3: false, or which shape fitted ("low" / "v")
   if(card && source==='voice' && info && info.ambiguous && cfg.lenient && card.tone===info.alt) lenient=true;
-  // Tone 3 card, heard as another tone, but low and not rising much: counts as Tone 3 (see lenient3OK)
-  if(!lenient && card && source==='voice' && info && cfg.lenient && card.tone===3 && tone!==3 && lenient3OK(info.feats)) lenient3=true;
+  // Tone 3 card, heard as another tone, but a half Tone 3 sitting low or a full V: counts as Tone 3
+  if(!lenient && card && source==='voice' && info && cfg.lenient && card.tone===3 && tone!==3) lenient3 = lenient3Kind(info.feats) || false;
   const right = !!card && (tone===card.tone || lenient || lenient3);
   // Read early and wrong: not judged, not scored, the fish does not move; the bar shows the same orange
   // "Try again" as a wrong answer in range. Logged with early:true, ignored:"early" (heard:null so it is not
@@ -1215,7 +1224,7 @@ function applyTone(tone, source, info){
   }
   // (read early and right: counted like an answer in range, logged with early:true)
   if(source==='voice' && state==='play')   // recognition log only (does not change the result)
-    logRec(tone, info, null, card, lenient || lenient3, Object.assign({}, lenient3 ? {lenient3:true} : null, early ? {early:true} : null));
+    logRec(tone, info, null, card, !!(lenient || lenient3), Object.assign({}, lenient3 ? {lenient3} : null, early ? {early:true} : null));
   if(lenient) tone=info.alt;
   if(lenient3) tone=3;
   lastDet={tone, source, info}; renderDet();
