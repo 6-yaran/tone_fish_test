@@ -868,10 +868,7 @@ function classify(all){
   let {tone, s3, alt, ambiguous, longLow, fallRise} = decideTone({...feats, range, dur});
   const kv = knnVec(feats, mn), knn = ambiguous ? knnPick(toneBank, kv, tone, alt) : null;
   if(knn && knn.pick!==tone){ alt=tone; tone=knn.pick; }
-  // the card this syllable is for: the one in reading range, or (read early) the one the bar previews. Before
-  // v3i an early read of the next card taught the sample bank / Tone 1 height as if it were for the current,
-  // already answered card (sheet e3nvnqhx: 来 read early on a Tone 1 card's turn counted as a Tone 1 sample).
-  const tgt = (state==='play' && game) ? (readNow() ? currentTarget() : hudTarget()) : null;
+  const tgt = (state==='play' && game) ? currentTarget() : null;
   if(tgt && tone===tgt.tone && !ambiguous){ const B=toneBank[tone]; B.push(kv); if(B.length>8) B.shift(); }
   if(hiLearnOK(tone, ambiguous, tgt ? tgt.tone : null)){
     hiHist.push(median(wv)); if(hiHist.length>10) hiHist.shift();
