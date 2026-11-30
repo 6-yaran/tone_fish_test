@@ -172,6 +172,7 @@
       <label class="sl"><span data-i18n="sEnd"></span><output id="o_end"></output></label>
       <input type="range" id="s_end" min="80" max="400" step="10">
       <label class="sl"><input type="checkbox" id="s_lenient"> <span data-i18n="sLenient"></span></label>
+      <label class="sl"><input type="checkbox" id="s_upload"> <span data-i18n="sUpload"></span></label>
       <p class="tip" data-i18n="tip"></p>
       <button class="ghost" id="logBtn" style="width:100%;margin-top:10px;font-size:14px" data-i18n="logBtn"></button>
       <p class="tip" id="logMsg" data-i18n="logTip"></p>
@@ -201,6 +202,8 @@ const I18N = {
     sMin:'이보다 짧은 소리는 무시 (ms · 잡음 방지)',
     sEnd:'음절이 끝났다고 보는 멈춤 길이 (ms)',
     sLenient:'초보자 관대 판정 (애매하게 들리면 목표 성조로 인정)',
+    sUpload:'인식 기록 익명 전송',
+    menuPrivacy:'인식을 개선하기 위해 인식 기록을 익명으로 수집해요 (녹음은 포함되지 않아요). 설정에서 끌 수 있어요.',
     tip:'소리 크기가 아니라 음높이의 모양으로 판별해요. 1성은 높고 평평하게, 2성은 올라가게, 3성은 내려갔다 올라오게, 4성은 높은 데서 뚝 떨어지게 말하세요. 주변 소음에 맞춰 기준이 자동으로 조정돼요. 음량 막대의 검은 선을 넘으면 목소리로 인식해요.',
     toneName:n=>`${n}성`,
     menuMicHint:'먼저 마이크를 켜 주세요. 마이크 허용 창이 뜨면 「허용」을 눌러야 게임이 목소리를 들을 수 있어요.',
@@ -266,6 +269,8 @@ const I18N = {
     sMin:'Ignore sounds shorter than (ms · filters noise)',
     sEnd:'Pause that ends a syllable (ms)',
     sLenient:'Beginner leniency (an unclear tone counts as the target tone)',
+    sUpload:'Send recognition logs anonymously',
+    menuPrivacy:'To improve recognition, recognition logs are collected anonymously (no audio recordings). You can turn this off in the settings.',
     tip:'Detection uses the shape of your pitch, not loudness. Tone 1: high and level. Tone 2: rising. Tone 3: dips low, then rises. Tone 4: falls sharply from high. The threshold adapts to background noise automatically; anything past the black line on the level bar counts as voice.',
     toneName:n=>`Tone ${n}`,
     menuMicHint:'Turn on the microphone first. When the permission prompt appears, tap "Allow" so the game can hear you.',
@@ -349,6 +354,11 @@ const CF = '"PingFang SC","Microsoft YaHei","Noto Sans SC","Apple SD Gothic Neo"
 /* ============================================================
    Recognition settings
    ============================================================ */
+// Version of the recognizer, written into every recognition log (copied or sent) as "version".
+const APP_VERSION = "v3c";
+// Where the recognition log of each game is sent (Google Apps Script web app URL, ends in /exec).
+// While it is not an https:// address nothing is sent.
+const LOG_URL = "https://script.google.com/macros/s/AKfycbyf8HQvV4mMb5x-WWOCm2TqMXNlyHWIBGnKH30d9ozhTLjKRKvAMhAzcTMeck7MnibRPw/exec";
 // Recognition exactly as in the last Nov 23 version.
 const cfg = { sens:8, flat:1.6, minMs:100, endMs:160, lenient:true };
 // Adaptive voice gate: track the background-noise level and treat anything clearly above it as voice.
@@ -367,6 +377,21 @@ bindSlider('min','minMs',v=>v+'');
 bindSlider('end','endMs',v=>v+'');
 { const c=document.getElementById('s_lenient'); c.checked=cfg.lenient; c.onchange=()=>{ cfg.lenient=c.checked; }; }
 document.getElementById('logBtn').onclick=()=>copyRecLog();
+// Anonymous player ID: 8 random characters made on the first visit and kept in this browser. It only tells
+// logs of the same player apart; nothing else about the player is stored or sent.
+const PLAYER_ID = (()=>{
+  const make = ()=>{ const A='abcdefghijkmnpqrstuvwxyz23456789', b=new Uint8Array(8); crypto.getRandomValues(b); return [...b].map(x=>A[x%32]).join(''); };
+  try{
+    let id = localStorage.getItem('toneFishPlayerId');
+    if(!/^[a-z0-9]{8}$/.test(id||'')){ id = make(); localStorage.setItem('toneFishPlayerId', id); }
+    return id;
+  }catch(e){ return make(); }   // storage blocked: a new ID for this visit only
+})();
+// "Send recognition logs anonymously" (on by default, remembered in this browser)
+let sendLogs = true;
+try{ sendLogs = localStorage.getItem('toneFishSendLogs') !== '0'; }catch(e){}
+{ const c=document.getElementById('s_upload'); c.checked=sendLogs;
+  c.onchange=()=>{ sendLogs=c.checked; try{ localStorage.setItem('toneFishSendLogs', sendLogs?'1':'0'); }catch(e){} }; }
 
 /* ============================================================
    Side panel: legend & buttons
@@ -397,7 +422,9 @@ function renderKeys(){
 let audioCtx=null, micOn=false, level=0, micErrMsg=null;
 const yinD = new Float32Array(1200);
 function yin(buf, sr){
-  const minF=70, maxF=550;
+  // 55 Hz floor (was 70): with a low voice the end of a Tone 4 fell under 70 Hz and the syllable was dropped
+  // as "no pitch" (log6: 大·大·下 with 1-3 pitched frames out of 8-11).
+  const minF=55, maxF=550;
   const maxTau=Math.min(Math.floor(sr/minF), yinD.length-1), minTau=Math.floor(sr/maxF);
   const N=buf.length-maxTau;
   if (N<200) return null;
@@ -449,8 +476,8 @@ async function turnMicOn(){
     audioCtx=ctx;
     if(audioCtx.state==='suspended'){ try{ await audioCtx.resume(); }catch(_){} }
     const src = audioCtx.createMediaStreamSource(stream);
-    // Keep only the voice-pitch band: cut rumble below 70 Hz and hiss above 1.5 kHz
-    const hp = audioCtx.createBiquadFilter(); hp.type='highpass'; hp.frequency.value=70;
+    // Keep only the voice-pitch band: cut rumble below 55 Hz and hiss above 1.5 kHz (55 like the YIN floor)
+    const hp = audioCtx.createBiquadFilter(); hp.type='highpass'; hp.frequency.value=55;
     const lp = audioCtx.createBiquadFilter(); lp.type='lowpass';  lp.frequency.value=1500;
     src.connect(hp); hp.connect(lp);
     startAudioAnalysis(lp);
@@ -496,7 +523,7 @@ function processFrame(buf, sr, now){
   let st=null;
   if(rms>gate){
     const f=yin(buf, sr);
-    if(f && f>70 && f<550) st = 12*Math.log2(f/55);   // semitone scale
+    if(f && f>55 && f<550) st = 12*Math.log2(f/55);   // semitone scale
   }
   // Learn the background level while nobody is speaking: drop quickly to quieter levels,
   // rise slowly (so a long syllable is never mistaken for noise). Steady non-voice sound
@@ -523,6 +550,12 @@ function processFrame(buf, sr, now){
    tone the card wanted. "Copy recognition log" puts it on the clipboard so it can be sent in to tune
    the recognizer on real voices. */
 const recLog=[];
+// The same entries for the current game only (for the upload at the end of the game)
+let gameLog=[], gameStartedAt=null, gamePart=1;
+function pushLog(e){
+  recLog.push(e); if(recLog.length>60) recLog.shift();
+  if(state==='play' || state==='pause'){ gameLog.push(e); if(gameLog.length>400) gameLog.shift(); }
+}
 const r2 = x => x==null ? null : Math.round(x*100)/100;
 function logRec(heard, info, ignored, tgt, lenient){
   const e={ t:new Date().toISOString().slice(11,19), want:tgt?tgt.tone:null, word:tgt?tgt.word[0]:null, heard, ignored };
@@ -530,8 +563,11 @@ function logRec(heard, info, ignored, tgt, lenient){
     e.alt=info.alt ?? null; e.ambiguous=!!info.ambiguous;
     if(lenient) e.lenient=true;
     if(info.knn) e.knn={dT:r2(info.knn.dT), dA:r2(info.knn.dA), pick:info.knn.pick};
+    if(info.bankRise) e.bankRise=true;   // a rising Tone 2/3 call switched by the player's own samples
+    if(info.longLow) e.longLow=true;     // decided by the "long and low → Tone 3" rule
     const c=info.contour||[], step=Math.max(1, c.length/24), c0=c[0]||0;   // ≤24 points, relative to the start
     e.dur=Math.round(info.dur); e.range=r2(info.range); e.s3=r2(info.s3);
+    if(info.hz!=null) e.hz=Math.round(info.hz*10)/10;   // mean detected frequency (Hz), to check for mains hum
     // absolute pitch (semitones above 55 Hz) and the voice range learned so far, so the range estimate can
     // be checked offline on real recordings
     e.st0=r2(c0); e.stMin=r2(Math.min(...c));
@@ -540,13 +576,55 @@ function logRec(heard, info, ignored, tgt, lenient){
     e.feats={}; for(const [k,v] of Object.entries(info.feats||{})) e.feats[k]=r2(v);
     if(info.vmask) e.vmask=info.vmask;
   }
-  recLog.push(e); if(recLog.length>60) recLog.shift();
+  pushLog(e);
 }
+// Recognition log: a steady 60 Hz (or 120 Hz) hum taken for a voice (charger, computer). No decision.
+function logHum(r){
+  if(state!=='play') return;
+  const tgt=currentTarget();
+  pushLog({ t:new Date().toISOString().slice(11,19), want:tgt?tgt.tone:null, word:tgt?tgt.word[0]:null, heard:null,
+            ignored:'hum', dur:Math.round(r.dur), range:r2(r.range), hz:Math.round(r.hz*10)/10 });
+}
+// Send the current game's log (anonymous: player ID only) to LOG_URL. Called when a game ends, when it is
+// restarted or left for the menu, and when the page is closed or hidden. Needs 5+ decided syllables.
+// Never shows an error: failures only go to the console.
+// Returns true when the log was handed to the browser for sending.
+function uploadGame(reason){
+  if(!sendLogs){ gameLog=[]; return false; }
+  const decided = gameLog.filter(e=>e.want && e.heard!=null);
+  // fewer than 5: dropped at the end of a game, kept when the page is only hidden (the game may go on)
+  if(decided.length < 5){ if(reason!=='exit') gameLog=[]; return false; }
+  const log=gameLog; gameLog=[];
+  if(!/^https:\/\//.test(LOG_URL)){ console.info('[Tone Fish] LOG_URL not set, recognition log not sent'); return false; }
+  const ok = decided.filter(e=>e.heard===e.want || e.lenient).length;
+  const now = new Date();
+  const payload = { app:document.title, version:APP_VERSION, playerId:PLAYER_ID,
+    sentAt:now.toISOString(), tzOffsetMin:-now.getTimezoneOffset(), startedAt:gameStartedAt, part:gamePart, end:reason,
+    accuracy:Math.round(1000*ok/decided.length)/1000, syllables:decided.length,
+    ua:navigator.userAgent.slice(0,80), cfg, log };
+  let body = JSON.stringify(payload);
+  while(body.length > 190000 && payload.log.length > 5){ payload.log = payload.log.slice(Math.ceil(payload.log.length*0.1)); body = JSON.stringify(payload); }
+  try{
+    // Closing the page: sendBeacon survives the unload (small bodies only)
+    if(reason==='exit' && navigator.sendBeacon && body.length < 60000 &&
+       navigator.sendBeacon(LOG_URL, new Blob([body], {type:'text/plain;charset=utf-8'}))) return true;
+    // text/plain + no-cors: a "simple" request Apps Script accepts without a CORS preflight
+    fetch(LOG_URL, {method:'POST', mode:'no-cors', headers:{'Content-Type':'text/plain;charset=utf-8'}, body, keepalive: body.length < 60000})
+      .catch(err=>console.warn('[Tone Fish] recognition log upload failed:', err));
+    return true;
+  }catch(err){ console.warn('[Tone Fish] recognition log upload failed:', err); return false; }
+}
+function startGameLog(){ gameLog=[]; gameStartedAt=new Date().toISOString(); gamePart=1; }
+// Page closed / reloaded, or hidden mid-game (phones may never come back): send what this game has so far.
+// If the player comes back, the rest of the game is sent later as the next part (same startedAt).
+const exitUpload = ()=>{ if((state==='play' || state==='pause') && uploadGame('exit')) gamePart++; };
+addEventListener('pagehide', exitUpload);
+document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='hidden') exitUpload(); });
 async function copyRecLog(){
   const msg=document.getElementById('logMsg');
   if(!recLog.length){ msg.textContent=L().logEmpty; return; }
   const misses=recLog.filter(e=>e.want && e.heard!==e.want).length;
-  const text=JSON.stringify({app:document.title, ua:navigator.userAgent.slice(0,80), cfg, misses, log:recLog});
+  const text=JSON.stringify({app:document.title, version:APP_VERSION, ua:navigator.userAgent.slice(0,80), cfg, misses, log:recLog});
   try{ await navigator.clipboard.writeText(text); msg.textContent=L().logCopied(recLog.length, misses); return; }catch(e){}
   // clipboard blocked: show the text so it can be copied by hand
   let ta=document.getElementById('logText');
@@ -556,7 +634,8 @@ async function copyRecLog(){
 function finishSeg(){
   seg.active=false;
   const r=classify(seg.pts);
-  if(r){ lastContour=r; applyTone(r.tone,'voice',r); }
+  if(r && r.hum) logHum(r);
+  else if(r){ lastContour=r; applyTone(r.tone,'voice',r); }
   else logNoReaction(seg.pts);
 }
 // Recognition log: a sound that was heard (voice for at least 150 ms) but gave too little pitch to pick a
@@ -568,7 +647,7 @@ function logNoReaction(pts){
   const tgt=currentTarget();
   const e={ t:new Date().toISOString().slice(11,19), want:tgt?tgt.tone:null, word:tgt?tgt.word[0]:null, heard:null,
             ignored:'nopitch', dur:Math.round(dur), frames:pts.length, pitched:pts.filter(p=>p.st!=null).length };
-  recLog.push(e); if(recLog.length>60) recLog.shift();
+  pushLog(e);
 }
 
 /* ---------- Tone classification from pitch-contour shape ---------- */
@@ -633,17 +712,73 @@ function hiStep(hist, prev){
   return prev==null ? t : prev + Math.max(-0.3, Math.min(0.3, t-prev));
 }
 const hiLevel = () => hiLev;
+// Spread of the Tone 1 samples (st). log6: a speaker whose Tone 1 wandered 17.7-20.5 st got Tone 1/4
+// syllables pushed into the low group (杯 1→2, 去 4→3). Robust SD (1.4826 × median absolute deviation, plain
+// SD for 2 samples): in log5 one stray sample made the plain SD 6.9 st and switched the split off for good.
+function sdOf(a){
+  if(a.length<2) return null;
+  if(a.length===2) return Math.abs(a[0]-a[1])/2;
+  const md=median(a);
+  return 1.4826*median(a.map(x=>Math.abs(x-md)));
+}
+// The 1/4 vs 2/3 group split by start height is used only once the Tone 1 height is solid: minN+ samples
+// that agree within maxSD st (robust SD). Before that the shape rules decide alone (as in v1); with
+// hintWhenOff the split's answer, when it differs, becomes the runner-up (ambiguous, so leniency can apply).
+// Replayed log3-log7 (3 players) with 6/1, 3/1, 4/1.5 and 4/1.5+hint: 4/1.5+hint kept every player's
+// accuracy with leniency at or above v3b except the intended 学 change, with the best lowest player.
+const SPLIT = {minN:4, maxSD:1.5, hintWhenOff:true};
+function hiSplitOK(f){ return f.hiN>=SPLIT.minN && f.hiSD!=null && f.hiSD<=SPLIT.maxSD && f.relStartHi!=null; }
 // Personal tone samples: syllables heard as the card's tone without doubt, last 8 per tone. When the rules
 // call a syllable ambiguous, the nearest samples choose between its tone and the runner-up. They follow the
 // player's voice as it drifts (lower, shorter) during a game. Features: absolute low point and start (st),
-// start-to-end change, dip, rise, and turn positions (x2, to weigh like semitones).
+// start-to-end change, dip, rise, turn positions (x2, to weigh like semitones), and length (4 per doubling
+// of the duration: a full Tone 3 is long, log6 你·草·小 516-750 ms vs Tone 2 250-350 ms).
 const toneBank={1:[],2:[],3:[],4:[]};
-function knnVec(f, mnAbs){ return [mnAbs, mnAbs+f.down, f.up-f.down, f.down, f.up, 2*f.minPos, 2*f.maxPos]; }
+function knnVec(f, mnAbs, dur){ return [mnAbs, mnAbs+f.down, f.up-f.down, f.down, f.up, 2*f.minPos, 2*f.maxPos, 4*Math.log2(Math.max(dur,60)/300)]; }
 function knnPick(bank, v, tone, alt){
   if(alt==null || bank[tone].length<3 || bank[alt].length<3) return null;
   const dist = t => { const ds=bank[t].map(u=>Math.hypot(...u.map((x,i)=>x-v[i]))).sort((a,b)=>a-b); return (ds[0]+ds[1])/2; };
   const dT=dist(tone), dA=dist(alt);
   return {dT, dA, pick: dA < 0.75*dT ? alt : tone};   // switch only when clearly closer to the runner-up
+}
+// A fragment too short and too flat to carry a tone (log7: 路 83 ms, range 0.01, heard as Tone 3): no
+// decision, treated like "no pitch".
+function isFragment(f){ return f.dur < 100 && f.range < 0.3; }
+// Mains hum (Korea: 60 Hz) from a charger or computer, now that the pitch floor is 55 Hz: a "syllable"
+// whose whole pitch stays at 57-63 Hz or at its double, 114-126 Hz, and does not move at all (range < 0.05 st;
+// mains hum is that steady, while a low male Tone 1 near 120 Hz still moves 0.1-0.2 st).
+function isHum(f){ return f.range < 0.05 && ((f.hzMin >= 57 && f.hzMax <= 63) || (f.hzMin >= 114 && f.hzMax <= 126)); }
+// Everything after the rules, kept free of the page so a recognition log can be replayed through it:
+// samples on close calls, samples on rising Tone 2/3 syllables, and learning the bank and the Tone 1 height.
+//   f: features (+range, dur)   mnAbs: absolute low point (st)   med: median pitch   tgtTone: card's tone or null
+function afterDecide(f, mnAbs, med, tgtTone){
+  let {tone, s3, alt, ambiguous, longLow} = decideTone(f);
+  const kv = knnVec(f, mnAbs, f.dur);
+  let knn = ambiguous ? knnPick(toneBank, kv, tone, alt) : null, bankRise = false;
+  if(knn && knn.pick!==tone){ alt=tone; tone=knn.pick; }
+  // A rising syllable heard as Tone 2 or 3: once this player has 3+ samples of both, the samples choose even
+  // when the rules were sure (full Tone 3s with a big final rise look like Tone 2 to the rules).
+  else if(!ambiguous && (tone===2 || tone===3) && f.up >= 1.5 && f.up > f.down){
+    const k = knnPick(toneBank, kv, tone, tone===2 ? 3 : 2);
+    if(k){ knn = k; if(k.pick!==tone){ alt=tone; tone=k.pick; bankRise=true; } }
+  }
+  // Learn only from sure calls the rules made themselves (a sample-switched call would feed itself).
+  if(tgtTone!=null && tone===tgtTone && !ambiguous && !bankRise){ const B=toneBank[tone]; B.push(kv); if(B.length>8) B.shift(); }
+  // Tone 1 height: also from ambiguous Tone 1s when the card was Tone 1 too (log7: most of this player's
+  // Tone 1s were ambiguous and hiHist froze at 3 samples). The 75th percentile and the 0.3 st step limit
+  // keep a stray low one from pulling it down.
+  if(tone===1 && tgtTone===1){
+    hiHist.push(med); if(hiHist.length>10) hiHist.shift();
+    hiLev = hiStep(hiHist, hiLev);
+  }
+  return {tone, s3, alt, ambiguous, knn, bankRise, longLow};
+}
+// Beginner leniency: a close call whose runner-up is the card's tone counts as that tone. Not on a Tone 2
+// card when the voice barely moved (up < 0.3, range < 0.4): that is a Tone 2 not said (log7: 学 up 0.21).
+function lenientOK(info, tgtTone){
+  if(!info || !info.ambiguous || tgtTone==null || info.alt!==tgtTone) return false;
+  if(tgtTone===2 && info.feats && info.feats.up < 0.3 && info.range < 0.4) return false;
+  return true;
 }
 // Tone 3 vs Tone 2 for a contour that ends higher than its lowest point. Positive = Tone 3.
 // Uses what listeners use: how late the turning point comes, how far the voice first drops,
@@ -661,9 +796,16 @@ function score3(f){
   // Tone 3 (log3: every Tone 3 low point -5.2..-7.7, Tone 2s -3.3..-5.0). Kept at 0.5: a creaky, badly
   // tracked Tone 2 (红, -6.6) flips to Tone 3 above ~0.6.
   if(f.relLowHi!=null && f.hiN>=3) s += 0.5*(-5 - Math.max(-8, Math.min(-3, f.relLowHi)));
-  if(f.relDur!=null) s += 0.6*(Math.min(1.6, f.relDur) - 1.05);
+  // Length: a full Tone 3 is long. Early in a game (no relDur yet) the absolute length stands in for it:
+  // 370 ms counts as 1.0, so 480 ms ≈ 1.3 (log6: 你 750 ms had no relDur and went to Tone 2).
+  s += 0.6*(Math.min(1.6, relDurOf(f)) - 1.05);
   return s;
 }
+const relDurOf = f => f.relDur!=null ? f.relDur : f.dur/370;
+// Long syllable (≥1.3× this player's usual length, or ≥480 ms before that is known): a rising one may be a
+// full Tone 3, so the shortcut "big rise → Tone 2" rules step aside and the Tone 3 score decides.
+// log6: Tone 3 你·草·小 516-750 ms (relDur 1.47-1.86), Tone 2 红·学 250-350 ms (0.56-0.81).
+const slow3 = f => relDurOf(f) >= 1.3;
 function classify(all){
   // Keep frames from the first to the last pitched frame. Unpitched frames in between (creak)
   // are filled with the lower neighbour so the contour keeps its real timing and its low stretch.
@@ -741,24 +883,21 @@ function classify(all){
   const hi = hiLevel();
   const feats = {minPos, maxPos, down, up, lowFrac, creak, relLow: floor!=null ? mn-floor : null, relDur, relStart,
                  relSpkLow: known ? mn-spkLow : null,
-                 relLowHi: hi!=null ? mn-hi : null, relStartHi: hi!=null ? start-hi : null, hiN: hiHist.length};
-  let {tone, s3, alt, ambiguous} = decideTone({...feats, range, dur});
-  const kv = knnVec(feats, mn), knn = ambiguous ? knnPick(toneBank, kv, tone, alt) : null;
-  if(knn && knn.pick!==tone){ alt=tone; tone=knn.pick; }
+                 relLowHi: hi!=null ? mn-hi : null, relStartHi: hi!=null ? start-hi : null, hiN: hiHist.length,
+                 hiSD: sdOf(hiHist)};
+  const hzs = wv.map(s=>55*Math.pow(2, s/12)), hz = mean(hzs);   // detected frequency, Hz
+  if(isHum({range, hzMin:Math.min(...hzs), hzMax:Math.max(...hzs)})) return {hum:true, dur, range, hz};
+  if(isFragment({dur, range})) return null;   // too short and flat to carry a tone: like "no pitch"
   const tgt = (state==='play' && game) ? currentTarget() : null;
-  if(tgt && tone===tgt.tone && !ambiguous){ const B=toneBank[tone]; B.push(kv); if(B.length>8) B.shift(); }
-  if(tone===1 && !ambiguous && tgt && tgt.tone===1){
-    hiHist.push(median(wv)); if(hiHist.length>10) hiHist.shift();
-    hiLev = hiStep(hiHist, hiLev);
-  }
+  const {tone, s3, alt, ambiguous, knn, bankRise, longLow} = afterDecide({...feats, range, dur}, mn, median(wv), tgt ? tgt.tone : null);
   rememberVoice(wv, dur);
-  return {tone, contour:wv, dur, range, s3, alt, ambiguous, knn, feats, vmask};
+  return {tone, contour:wv, dur, range, hz, s3, alt, ambiguous, knn, bankRise, longLow, feats, vmask};
 }
 // The tone decision, from the features only, so a copied recognition log can be replayed through it.
 // Besides the tone it says whether the call was a close one (ambiguous) and the runner-up tone (alt).
 const RULE_TH = () => ({flat:cfg.flat, rise2:2.0, rise08:0.8, fall4:-2.0, hiSplit:-2, low3:-5});
 function decideTone(f){
-  const th=RULE_TH(), {tone, s3} = decideCore(f, th);
+  const th=RULE_TH(), core = decideCore(f, th), {tone, s3} = core;
   const {range, up, down, minPos, maxPos, creak} = f, d=up-down;
   let alt=null;
   if(tone===1 && f.dur < 120 && minPos >= 0.8 && maxPos <= 0.2) alt = 4;
@@ -780,14 +919,20 @@ function decideTone(f){
   }
   // Near the Tone 1 height splits: start within 0.5 st of -2 (1/4 vs 2/3 group), or a low-group low point
   // within 0.5 st of -5 (2 vs 3).
-  if(alt==null && f.hiN>=3 && f.relStartHi!=null){
+  if(alt==null && hiSplitOK(f)){
     if(Math.abs(f.relStartHi-th.hiSplit) <= 0.5){
       const t2 = decideCore(f, {...th, hiSplit: f.relStartHi>=th.hiSplit ? f.relStartHi+1e-3 : f.relStartHi}).tone;
       if(t2!==tone) alt=t2;
     } else if(f.relStartHi < th.hiSplit && f.relLowHi!=null && Math.abs(f.relLowHi-th.low3) <= 0.5 && (tone===2 || tone===3))
       alt = tone===3 ? 2 : 3;
   }
-  return {tone, s3, alt, ambiguous: alt!=null};
+  // Split still off (too few / too spread Tone 1 samples): what the split would say, when it differs,
+  // becomes the runner-up, so a close call can still be counted by leniency.
+  if(SPLIT.hintWhenOff && !hiSplitOK(f) && f.relStartHi!=null){
+    const tg = decideCore(f, {...th, forceSplit:true}).tone;
+    if(tg!==tone) alt = tg;
+  }
+  return {tone, s3, alt, ambiguous: alt!=null, longLow: core.longLow};
 }
 function decideCore(f, th){
   const {range, dur, minPos, maxPos, down, up, lowFrac, creak, relStart, relSpkLow, relStartHi, relLowHi} = f;
@@ -796,8 +941,11 @@ function decideCore(f, th){
   // (log3: Tone 1/4 start -1.0..+1.6 st from it, Tone 2/3 at -2.8..-7.5). High start: Tone 1 or 4 only;
   // low start: Tone 2 or 3 only, a low point 5+ st under Tone 1 leaning Tone 3. The shape rules still pick
   // within the group.
-  const hiOK = f.hiN>=3 && relStartHi!=null;
+  // Tone 1 height solid enough (SPLIT); th.forceSplit asks what the split would say while it is still off
+  const hiOK = th.forceSplit ? relStartHi!=null : hiSplitOK(f);
   const lo = hiOK && relStartHi < th.hiSplit, hi = hiOK && !lo;
+  const slow = slow3(f);       // long: the shortcut Tone 2 rules below step aside for the Tone 3 score
+  let longLow = false;         // set when the "long and low → Tone 3" rule decided (logged, to check it)
   const lo3 = lo && relLowHi!=null && relLowHi <= th.low3;
   // Range not learned yet but Tone 1 height known: a small movement starting near Tone 1 height is a Tone 1
   // (log: 山, range 2.24, down 2.12, up 0.7 at the start of a game was heard as Tone 3).
@@ -820,7 +968,7 @@ function decideCore(f, th){
     // Little change but low in the voice: a half Tone 3, not a Tone 1 (Tone 1 is the high tone). Logged
     // Tone 1s start -1.2..+0.9 st from the middle of the voice, Tone 3s -3.3..-4.1.
     else tone = lo ? (lo3 ? 3 : 2) : (known && relStart <= -2.5) ? 3 : 1;
-  } else if(up-down >= th.rise2 && down < 1.5 && creak < 0.3){
+  } else if(up-down >= th.rise2 && down < 1.5 && creak < 0.3 && !slow){
     // Ends 2+ st higher than it starts (end - start = up - down): Tone 2. In the logs Tone 3 never changed
     // more than ~1.7 st from start to end (雨 -1.6, 好 -1.1, 水 +1.5), Tone 2 rose up to 5.6 st.
     // Not when it first dips 1.5+ st (a full Tone 3 dips deep, logged Tone 2s at most 0.86 st) or is very
@@ -857,18 +1005,18 @@ function decideCore(f, th){
       // Sags a little and comes back to about where it started: a Tone 1 (log: 星, 0.56 st dip, ends only
       // 0.8 st above the start). Tone 2 ends clearly higher (logged: 1.4 st or more). Low in the voice: Tone 3.
       tone = (known && relStart <= -2.5) ? 3 : 1;
-    } else if(up-down >= th.rise08 && down < 3.0 && up >= 1.5 && creak < 0.2 && !lo3){
+    } else if(up-down >= th.rise08 && down < 3.0 && up >= 1.5 && creak < 0.2 && !lo3 && !slow){
       // Check-mark shape, small or big: a dip, then a rise that ends clearly (0.8+ st) above the start:
       // Tone 2, wherever the turn comes (logs: 门 0.91/2.03 turning at 47%, 学 0.73/1.80; big check marks
       // like 云/门 with a deeper dip were read as Tone 3). In all logs no Tone 3 ended 0.8+ st above its
       // start without heavy creak: 雨 1.61/1.71 (+0.1 st), 你/雨/水 end lower; 水 +1.5 and 草 have 31-47% creak.
       tone = 2;
-    } else if(up >= 1.8 && up > down && down < 1.6 && minPos < 0.4 && creak < 0.15 && !lo3){
+    } else if(up >= 1.8 && up > down && down < 1.6 && minPos < 0.4 && creak < 0.15 && !lo3 && !slow){
       // Turns early and rises more than it dipped, ending above the start: Tone 2 (logs: 羊 1.45/1.95,
       // 鱼 1.14/2.46 st dip/rise, turning at 30-35%). Tone 3 turns later and moves less; a deep dip
       // (1.6+ st) is left to the score, as a full Tone 3 dips deep.
       tone = 2;
-    } else if(down < 1.0 && up >= Math.max(2.0, (creak < 0.15 ? 2 : 3)*down) && creak < 0.3 && !lo3){
+    } else if(down < 1.0 && up >= Math.max(2.0, (creak < 0.15 ? 2 : 3)*down) && creak < 0.3 && !lo3 && !slow){
       // With almost no creak a rise of twice the dip is enough (log: 门 0.91/2.03 st, turning at 47%).
       // Barely dips, then rises a lot: Tone 2, wherever the turn comes. A Tone 2 often stays level for a while
       // and rises only at the end; the late low point and long low stretch made the Tone 3 score pick it
@@ -876,13 +1024,18 @@ function decideCore(f, th){
       // dip first (雨 3.1 st) or rise only ~1.5 st (雨, 水). Heavy creak is left to the score: there the
       // Tone 3 low part may simply be missing.
       tone = 2;
-    } else if(down < 0.6 && minPos < 0.3 && creak < 0.4 && !lo3){
+    } else if(down < 0.6 && minPos < 0.3 && creak < 0.4 && !lo3 && !slow){
       // rises from the start with no real dip: Tone 3 always drops first. Not when much of the syllable
       // was creaky (no pitch): then its low part is simply missing and the Tone 3 score below decides.
       tone = 2;
     } else {
       s3 = score3(f);
       tone = s3 > 0.3 ? 3 : 2;
+      // Long and low: a low point 5+ st under Tone 1 (3+ samples) in a long syllable is a Tone 3 even with a
+      // shallow dip (log7: 米 relLowHi -5.3, relDur 1.6, heard as Tone 2). Every logged Tone 2 this low was
+      // short (log6 红·学 -6..-7 at relDur 0.56-0.81) and every long one sat higher (log7 云·鱼·门 -1..-2.4).
+      // Needs a real dip (0.5+ st, 米 0.76): log5 人 was a long, low Tone 2 that only rose (dip 0.03).
+      if(tone===2 && slow && down >= 0.5 && f.hiN>=3 && relLowHi!=null && relLowHi <= th.low3){ tone = 3; longLow = true; }
     }
   }
   // Any other rule that left its group: a fall from a low start is a Tone 3 said without the rise, a level
@@ -890,7 +1043,7 @@ function decideCore(f, th){
   if(lo && tone===4) tone = 3;
   else if(lo && tone===1) tone = lo3 ? 3 : 2;
   else if(hi && (tone===2 || tone===3)){ tone = down-up >= 1.0 ? 4 : 1; s3 = null; }
-  return {tone, s3};
+  return {tone, s3, longLow: longLow && tone===3};
 }
 
 /* ---------- Live pitch plot ---------- */
@@ -971,6 +1124,7 @@ function newGame(){
     hearts:5, inv:0, score:0, streak:0, best:0, shake:0,
     particles:[], floats:[], clouds:[...Array(14)].map(()=>({x:Math.random()*W, y:20+Math.random()*(GROUND-20), s:0.2+Math.random()*0.8})),   // rising bubbles
     stats:{1:[0,0],2:[0,0],3:[0,0],4:[0,0]}, t:0 };
+  startGameLog();
 }
 newGame();
 
@@ -1062,9 +1216,9 @@ function renderDet(){
 function applyTone(tone, source, info){
   // Beginner leniency: a close call whose runner-up is the card's tone counts as that tone
   let lenient=false;
-  if(state==='play' && source==='voice' && info && info.ambiguous && cfg.lenient){
+  if(state==='play' && source==='voice' && info && cfg.lenient){
     const t0=currentTarget();
-    if(t0 && t0.tone===info.alt) lenient=true;
+    lenient = lenientOK(info, t0 ? t0.tone : null);
   }
   if(source==='voice' && state==='play') logRec(tone, info, null, currentTarget(), lenient);   // recognition log only (does not change the result)
   if(lenient) tone=info.alt;
@@ -1422,6 +1576,7 @@ function drawCoralTuft(x,y,s,color){
 /* ---------- Menu / pause / game-over dialogs ---------- */
 const overlay=document.getElementById('overlay'), dlg=document.getElementById('dlg');
 function showMenu(){
+  if(state==='play' || state==='pause') uploadGame('menu');   // game left for the menu
   endTutorialMode();
   state='menu'; overlay.classList.remove('hidden');
   const moves=[1,2,3,4].map(t=>`<b style="color:${TONES[t].color}">${toneName(t)} ${TONES[t].icon}</b><span>${L().moveShort[t]}</span>`).join('');
@@ -1438,6 +1593,7 @@ function showMenu(){
     <p>${L().menuP2}</p>
     <p>${L().menuTiming}</p>
     <p>${L().menuP3}</p>
+    <p class="tip">${L().menuPrivacy}</p>
     ${first ? `<p><b>${L().tutorialRec}</b></p>` : ''}
     <div class="row">
       ${first ? `<button class="share" id="tutB">▶ ${L().tutorial}</button>` : ''}
@@ -1516,6 +1672,7 @@ function positionCoach(){
   else { coachEl.style.bottom = Math.round((H-GROUND+8)*s)+'px'; coachEl.style.top = 'auto'; }
 }
 function gameOver(){
+  uploadGame('over');
   state='over'; game.shake=0; game.inv=0; renderOver();
 }
 function renderOver(){
@@ -1604,6 +1761,7 @@ function togglePause(){
 }
 // Restart the current run from the beginning (a tutorial restarts the tutorial)
 function restartGame(){
+  if(state==='play' || state==='pause') uploadGame('restart');
   if(tut){ const keep=speedBeforeTut; endTutorialMode(); speedBeforeTut=keep; startTutorial(); speedBeforeTut=keep; return; }
   newGame(); state='play'; overlay.classList.add('hidden');
 }
