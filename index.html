@@ -367,7 +367,9 @@ const CF = '"PingFang SC","Microsoft YaHei","Noto Sans SC","Apple SD Gothic Neo"
 //       creaky syllables with only 2-3 pitched frames are classified (fewPitch)
 // v3i2 = v3i + a wrong answer in range does not move the fish (the same card can be read again); right after a
 //       card is missed nothing is judged for 0.8 s (ignored:"cooldown") and the bar says "Next word"
-const APP_VERSION = "v3i2";
+// v3i3 = v3i2 + "last syllable" plot on a fixed scale with the card's reference shape; a Tone 4 that rises
+//       first has its fall measured from the peak (peakFall)
+const APP_VERSION = "v3i3";
 // Where the recognition log of each game is sent (Google Apps Script web app URL, ends in /exec).
 // While it is not an https:// address nothing is sent.
 const LOG_URL = "https://script.google.com/macros/s/AKfycbyf8HQvV4mMb5x-WWOCm2TqMXNlyHWIBGnKH30d9ozhTLjKRKvAMhAzcTMeck7MnibRPw/exec";
@@ -512,6 +514,7 @@ addEventListener('pointerdown', ()=>{ if(audioCtx && audioCtx.state==='suspended
 const seg={active:false, pts:[], start:0, last:0};
 const recent=[];          // pitch points from the last few seconds (live plot)
 let lastContour=null;     // contour of the last syllable
+let lastRefTone=null;     // tone of the card it was read for (reference shape in the plot)
 /* ---------- Audio analysis (as in the Nov 23 17:30 version) ----------
    The pitch is read once per screen frame from an analyser, exactly like the version whose recognition
    worked best. Keep the game in front while playing: a hidden or unfocused window slows screen frames. */
@@ -580,6 +583,7 @@ function logRec(heard, info, ignored, tgt, lenient, extra){
     if(info.knn) e.knn={dT:r2(info.knn.dT), dA:r2(info.knn.dA), pick:info.knn.pick};
     if(info.longLow) e.longLow=true;     // decided by the "long and low → Tone 3" rule
     if(info.fallRise) e.fallRise=true;   // decided by the "falls, then only partly rises → Tone 3" rule
+    if(info.peakFall) e.peakFall=true;   // Tone 4 only with the fall measured from the peak
     const c=info.contour||[], step=Math.max(1, c.length/24), c0=c[0]||0;   // ≤24 points, relative to the start
     e.dur=Math.round(info.dur); e.range=r2(info.range); e.s3=r2(info.s3);
     if(info.hz!=null) e.hz=Math.round(info.hz*10)/10;   // mean detected frequency (Hz)
@@ -656,7 +660,12 @@ async function copyRecLog(){
 function finishSeg(){
   seg.active=false;
   const r=classify(seg.pts);
-  if(r){ lastContour=r; applyTone(r.tone,'voice',r); }
+  if(r){
+    lastContour=r;
+    const c = state==='play' ? (readNow() ? currentTarget() : hudTarget()) : null;   // the card being read (plot only)
+    lastRefTone = c ? c.tone : null;
+    applyTone(r.tone,'voice',r);
+  }
   else logNoReaction(seg.pts);
 }
 // A sound that was heard (voice above the gate for at least 120 ms) but gave too little pitch to pick a tone.
@@ -867,7 +876,7 @@ function classify(all){
                  relLowHi: hi!=null ? mn-hi : null, relStartHi: hi!=null ? start-hi : null, hiN: hiHist.length,
                  endRel: wv[wv.length-1]-wv[0]};   // end minus start (st), for the fall-then-partial-rise rule
   const hz = mean(wv.map(s=>55*Math.pow(2, s/12)));   // mean detected frequency (Hz), logged
-  let {tone, s3, alt, ambiguous, longLow, fallRise} = decideTone({...feats, range, dur});
+  let {tone, s3, alt, ambiguous, longLow, fallRise, peakFall} = decideTone({...feats, range, dur, contour:wv});
   const kv = knnVec(feats, mn), knn = ambiguous ? knnPick(toneBank, kv, tone, alt) : null;
   if(knn && knn.pick!==tone){ alt=tone; tone=knn.pick; }
   const tgt = (state==='play' && game) ? currentTarget() : null;
@@ -877,7 +886,7 @@ function classify(all){
     hiLev = hiStep(hiHist, hiLev);
   }
   rememberVoice(wv, dur);
-  return {tone, contour:wv, dur, range, hz, s3, alt, ambiguous, knn, longLow, fallRise, fewPitch, feats, vmask};
+  return {tone, contour:wv, dur, range, hz, s3, alt, ambiguous, knn, longLow, fallRise, peakFall, fewPitch, feats, vmask};
 }
 // Which syllables teach the Tone 1 height (hiHist): heard as Tone 1 on a Tone 1 card, ambiguous ones too
 // (from v3c). sheet e3nvnqhx (v3h): most Tone 1s were ambiguous and hiHist stayed at 2-3 samples a whole
@@ -916,7 +925,19 @@ function decideTone(f){
     } else if(f.relStartHi < th.hiSplit && f.relLowHi!=null && Math.abs(f.relLowHi-th.low3) <= 0.5 && (tone===2 || tone===3))
       alt = tone===3 ? 2 : 3;
   }
-  return {tone, s3, alt, ambiguous: alt!=null, longLow: core.longLow, fallRise: core.fallRise};
+  return {tone, s3, alt, ambiguous: alt!=null, longLow: core.longLow, fallRise: core.fallRise, peakFall: core.peakFall};
+}
+// Is the highest point of a contour (st per frame) a real peak, not a spike? On the way up to it no two
+// neighbouring frames differ by more than 1 st, and the voice stays within 0.3 st of it for 2+ frames in a row.
+// (used by peakFall; no contour → false)
+function peakSteady(c){
+  if(!c || c.length < 3) return false;
+  let xi=0; for(let i=1;i<c.length;i++) if(c[i]>c[xi]) xi=i;
+  for(let i=1;i<=xi;i++) if(Math.abs(c[i]-c[i-1]) > 1) return false;
+  const mx=c[xi]; let n=1;
+  for(let i=xi-1; i>=0 && c[i]>=mx-0.3; i--) n++;
+  for(let i=xi+1; i<c.length && c[i]>=mx-0.3; i++) n++;
+  return n >= 2;
 }
 function decideCore(f, th){
   const {range, dur, minPos, maxPos, down, up, lowFrac, creak, relStart, relSpkLow, relStartHi, relLowHi} = f;
@@ -926,7 +947,17 @@ function decideCore(f, th){
   // groups included (sheet yhqnf6ex: Tone 3s end -0.3..-2.0 under their start, Tone 2s end above it; 雨·水·你
   // start only 1.6-1.9 st under Tone 1). endRel = last contour point minus the first.
   if(f.endRel!=null && f.endRel <= -0.3 && down >= 0.8 && up >= 0.3 && minPos <= 0.75 && (relStartHi==null || relStartHi < -1))
-    return {tone:3, s3:null, longLow:false, fallRise:true};
+    return {tone:3, s3:null, longLow:false, fallRise:true, peakFall:false};
+  // Tone 4 that first rises a little: the fall is measured from the peak, not from the start, when the peak
+  // comes in the first half and the voice falls 1.5+ st from it to the end (peak to end = range - up).
+  // Used only by the Tone 4 checks below (fall4, fastFall, the slow-fall → Tone 1 rule, the high-group split).
+  // (sheet yhqnf6ex v3i2: 路 rose 1.2 st, then fell 1.7 st; from the start only 0.55 st → heard as Tone 1)
+  // Also needed: the peak is no more than 1.5 st under the Tone 1 height (peak - Tone 1 = relLowHi + range;
+  // not used while the Tone 1 height is unknown), and the peak is not a spike (see peakSteady).
+  const pf = !th.noPeak && maxPos <= 0.5 && range - up >= 1.5 &&
+             relLowHi!=null && relLowHi + range >= -1.5 && peakSteady(f.contour);
+  const fall = pf ? Math.max(down, range - up) : down;   // fall used by the Tone 4 checks
+  const fallEnd = pf ? Math.min(up - down, up - range) : up - down;   // end minus start (or minus the peak)
   const known = relStart!=null;
   // Tone 1 height solid (3+ samples): where the syllable starts against it splits the tones in two groups
   // (log3: Tone 1/4 start -1.0..+1.6 st from it, Tone 2/3 at -2.8..-7.5). High start: Tone 1 or 4 only;
@@ -948,7 +979,7 @@ function decideCore(f, th){
   // A short Tone 4 can fall only ~1–1.5 semitones in total, but it falls fast and all the way (e.g. 1.33 st
   // in 0.17 s); a Tone 1 drifts at most ~4–5 st/s and not steadily from start to end. Checked on 168 logged
   // syllables: this fixed 2 Tone 4s and touched no Tone 1.
-  const fastFall = maxPos <= 0.35 && minPos >= 0.65 && down >= 1.0 && down/(dur/1000) >= 5;
+  const fastFall = maxPos <= 0.35 && minPos >= 0.65 && fall >= 1.0 && fall/(dur/1000) >= 5;
   // A creaky syllable that starts high and falls is a Tone 4 with a creaky end, not a Tone 3 (log: 树).
   // A short fast fall that starts low in the voice is a Tone 3 said without the rise (log: 好, 3.3 st under
   // the middle of the voice); Tone 4 starts near the top.
@@ -964,7 +995,7 @@ function decideCore(f, th){
     // Not when it first dips 1.5+ st (a full Tone 3 dips deep, logged Tone 2s at most 0.86 st) or is very
     // creaky (the Tone 3 low part may be missing).
     tone = 2;
-  } else if(up-down <= th.fall4 && up < 1.0 && !(known && relStart <= -2) && !lo){
+  } else if(fallEnd <= th.fall4 && up < 1.0 && !(known && relStart <= -2) && !lo){
     // Ends 2+ st lower than it starts: Tone 4. Not when it starts far down in the voice (no room for a
     // Tone 4 fall there: a Tone 3 said without the rise).
     tone = 4;
@@ -990,7 +1021,7 @@ function decideCore(f, th){
       else if(lowFrac >= 0.45 && minPos < 0.85) tone = nearHi ? 1 : 3;
       // A slow, small fall is a Tone 1 drifting down, not a Tone 4: logged Tone 4s fall 10-30 st/s,
       // a Tone 1 (天) drifted 1.1 st over 0.47 s (2.4 st/s).
-      if(tone===4 && range < 2.5 && down/(dur/1000) < 5 && creak < 0.3) tone = (known && relStart <= -2.5) ? 3 : 1;
+      if(tone===4 && range < 2.5 && fall/(dur/1000) < 5 && creak < 0.3) tone = (known && relStart <= -2.5) ? 3 : 1;
     } else if(up-down < 1.0 && down < 1.0 && range < 2.2 && creak < 0.3){
       // Sags a little and comes back to about where it started: a Tone 1 (log: 星, 0.56 st dip, ends only
       // 0.8 st above the start). Tone 2 ends clearly higher (logged: 1.4 st or more). Low in the voice: Tone 3.
@@ -1031,13 +1062,25 @@ function decideCore(f, th){
   // low syllable goes by its low point; a dip-rise from a high start is a Tone 1 (small) or Tone 4 (falls).
   if(lo && tone===4) tone = 3;
   else if(lo && tone===1) tone = lo3 ? 3 : 2;
-  else if(hi && (tone===2 || tone===3)){ tone = down-up >= 1.0 ? 4 : 1; s3 = null; }
-  return {tone, s3, longLow: longLow && tone===3, fallRise:false};
+  else if(hi && (tone===2 || tone===3)){ tone = fall-up >= 1.0 ? 4 : 1; s3 = null; }
+  // peakFall: Tone 4 only because the fall was measured from the peak (logged). It never overrides a Tone 3
+  // (e.g. "starts low → Tone 3"): then the decision without it stands.
+  let peakFall = false;
+  if(pf && tone===4){
+    const base = decideCore(f, {...th, noPeak:true});
+    if(base.tone===3) return base;
+    peakFall = base.tone!==4;
+  }
+  return {tone, s3, longLow: longLow && tone===3, fallRise:false, peakFall};
 }
 
 /* ---------- Live pitch plot ---------- */
 const pc=document.getElementById('pitch'), px=pc.getContext('2d');
 function sizePitch(){ const d=devicePixelRatio||1; pc.width=pc.clientWidth*d; pc.height=pc.clientHeight*d; px.setTransform(d,0,0,d,0,0); }
+// "Last syllable" plot: smallest vertical span (semitones) and the reference shape of each tone, in semitones
+// relative to the start (Tone 1 level, Tone 2 rises ~3, Tone 3 dips ~3 and comes partly back, Tone 4 falls ~5)
+const LAST_SPAN = 8;
+const REF_SHAPE = {1:[0,0,0,0,0,0,0,0], 2:[0,-0.3,-0.4,0,0.8,1.7,2.5,3], 3:[0,-1,-2,-2.8,-3,-2.8,-2.2,-1.5], 4:[0,-0.4,-1.2,-2.2,-3.2,-4,-4.6,-5]};
 function drawPitch(now){
   const W=pc.clientWidth, H=pc.clientHeight;
   px.clearRect(0,0,W,H);
@@ -1064,10 +1107,21 @@ function drawPitch(now){
   px.strokeStyle='#e3ddd0'; px.beginPath(); px.moveTo(plotW+6,8); px.lineTo(plotW+6,H-8); px.stroke();
   px.fillText(L().lastSyl, plotW+14, 14);
   if(lastContour){
-    const v=lastContour.contour, c=mean(v), x0=plotW+16, ww=W-x0-8;
-    px.strokeStyle=TONES[lastContour.tone].color; px.lineWidth=3; px.lineJoin='round'; px.beginPath();
-    v.forEach((s,i)=>{ const x=x0+ww*i/Math.max(1,v.length-1), y=H/2-(s-c)*H/16; i?px.lineTo(x,y):px.moveTo(x,y); });
-    px.stroke();
+    // Fixed vertical scale: the box always spans at least LAST_SPAN semitones (more only when the curve or the
+    // reference does not fit), so a small movement looks small. The card's reference shape is drawn faintly,
+    // starting where the syllable starts. Display only: recognition is not affected.
+    const v=lastContour.contour, s0=v[0], x0=plotW+16, ww=W-x0-8, top=22, bot=H-8;
+    const ref = lastRefTone ? REF_SHAPE[lastRefTone].map(d=>s0+d) : [];
+    const all=[...v, ...ref], lo=Math.min(...all), hi=Math.max(...all);
+    const span=Math.max(LAST_SPAN, hi-lo+1), mid=(lo+hi)/2, k=(bot-top)/span;
+    const Y = s => (top+bot)/2 - (s-mid)*k;
+    const line = (pts, color, width, alpha) => {
+      px.save(); px.globalAlpha=alpha; px.strokeStyle=color; px.lineWidth=width; px.lineJoin='round'; px.lineCap='round'; px.beginPath();
+      pts.forEach((s,i)=>{ const x=x0+ww*i/Math.max(1,pts.length-1); i?px.lineTo(x,Y(s)):px.moveTo(x,Y(s)); });
+      px.stroke(); px.restore();
+    };
+    if(ref.length) line(ref, TONES[lastRefTone].color, 7, 0.22);
+    line(v, TONES[lastContour.tone].color, 3, 1);
   }
 }
 
