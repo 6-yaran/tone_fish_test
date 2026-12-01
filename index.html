@@ -369,7 +369,10 @@ const CF = '"PingFang SC","Microsoft YaHei","Noto Sans SC","Apple SD Gothic Neo"
 //       card is missed nothing is judged for 0.8 s (ignored:"cooldown") and the bar says "Next word"
 // v3i3 = v3i2 + "last syllable" plot on a fixed scale with the card's reference shape; a Tone 4 that rises
 //       first has its fall measured from the peak (peakFall)
-const APP_VERSION = "v3i3";
+// v3i4 = v3i3 + every game (new game, restart, play again, tutorial) starts with an empty voice range
+//       (voiceHist), Tone 1 height (hiHist / hiLevel) and tone samples (toneBank): each game learns the
+//       player's voice again (sheet 2icet3ri: two players took turns on one phone and the data carried over)
+const APP_VERSION = "v3i4";
 // Where the recognition log of each game is sent (Google Apps Script web app URL, ends in /exec).
 // While it is not an https:// address nothing is sent.
 const LOG_URL = "https://script.google.com/macros/s/AKfycbyf8HQvV4mMb5x-WWOCm2TqMXNlyHWIBGnKH30d9ozhTLjKRKvAMhAzcTMeck7MnibRPw/exec";
@@ -1167,7 +1170,15 @@ function newGame(){
     hearts:5, inv:0, score:0, streak:0, best:0, shake:0,
     particles:[], floats:[], clouds:[...Array(14)].map(()=>({x:Math.random()*W, y:20+Math.random()*(GROUND-20), s:0.2+Math.random()*0.8})),   // rising bubbles
     stats:{1:[0,0],2:[0,0],3:[0,0],4:[0,0]}, t:0 };
+  resetVoiceData();
   startGameLog();
+}
+// v3i4: forget what was learned about the voice in earlier games, so this game learns it afresh
+// (the warm-up cards teach the Tone 1 height again; the voice range starts after the warm-up as before).
+function resetVoiceData(){
+  hiHist.length=0; hiLev=null;
+  voiceHist.vals=[]; voiceHist.durs=[]; voiceHist.syl=[]; voiceHist.n=0; voiceHist.floor=undefined;
+  for(const t of [1,2,3,4]) toneBank[t].length=0;
 }
 newGame();
 
