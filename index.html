@@ -377,7 +377,12 @@ const CF = '"PingFang SC","Microsoft YaHei","Noto Sans SC","Apple SD Gothic Neo"
 //       0.3 as before); Tone 2 cards: a clear rise counts as Tone 2 (lenient2:"rise")
 // v3i6 = v3i5 + Tone 4 cards: a sound of 150+ ms that is mostly creak (over 60% of its voiced frames without a
 //       pitch) counts as Tone 4, also when it gave no pitch at all (lenient4:"creak")
-const APP_VERSION = "v3i6";
+// v3i7 = v3i6 + Tone 1 height: level syllables (range ≤ 0.5) on Tone 1 cards are learned whatever they were
+//       heard as, no step limit while fewer than 6 samples, nothing learned from syllables
+//       ignored (cooldown, early); the cooldown ignores only a repeat of the tone the missed card itself was last
+//       judged as; Tone 1 cards: a very level sound not far under the Tone 1 height counts as Tone 1
+//       (lenient1:"flat")
+const APP_VERSION = "v3i7";
 // Where the recognition log of each game is sent (Google Apps Script web app URL, ends in /exec).
 // While it is not an https:// address nothing is sent.
 const LOG_URL = "https://script.google.com/macros/s/AKfycbyf8HQvV4mMb5x-WWOCm2TqMXNlyHWIBGnKH30d9ozhTLjKRKvAMhAzcTMeck7MnibRPw/exec";
@@ -676,7 +681,8 @@ function finishSeg(){
     lastContour=r;
     const c = state==='play' ? (readNow() ? currentTarget() : hudTarget()) : null;   // the card being read (plot only)
     lastRefTone = c ? c.tone : null;
-    applyTone(r.tone,'voice',r);
+    const ignored = applyTone(r.tone,'voice',r);
+    if(r.hiSample!=null && !ignored) learnHi(r.hiSample);   // v3i7: not from ignored syllables (cooldown, early)
   }
   else logNoReaction(seg.pts);
 }
@@ -766,7 +772,11 @@ function pct(arr,p){ const s=[...arr].sort((x,y)=>x-y); return s[Math.min(s.leng
 const hiHist=[]; let hiLev=null;
 function hiStep(hist, prev){
   if(hist.length<2) return null;
+  // v3i7: fewer than 6 samples: their 75th percentile with no step limit (sheet vpf9zupr v3i6: a high first 飞
+  // and the 0.3/0.6 st steps kept the height over her later Tone 1s). (The median was tried: it put the height
+  // too low early in a game and many Tone 2s were heard as Tone 1, so it was not used.)
   const t=pct(hist,0.75);
+  if(hist.length<6) return t;
   return prev==null ? t : prev + Math.max(-0.3, Math.min(0.6, t-prev));   // v3i5: up 0.6 st, down 0.3 st per sample
 }
 const hiLevel = () => hiLev;
@@ -900,17 +910,23 @@ function classify(all){
   if(knn && knn.pick!==tone){ alt=tone; tone=knn.pick; }
   const tgt = (state==='play' && game) ? currentTarget() : null;
   if(tgt && tone===tgt.tone && !ambiguous){ const B=toneBank[tone]; B.push(kv); if(B.length>8) B.shift(); }
-  if(hiLearnOK(tone, ambiguous, tgt ? tgt.tone : null)){
-    hiHist.push(median(wv)); if(hiHist.length>10) hiHist.shift();
-    hiLev = hiStep(hiHist, hiLev);
-  }
+  // v3i7: the Tone 1 height sample is only kept once applyTone() has judged the syllable (finishSeg): a syllable
+  // ignored in the cooldown after a miss or read early and wrong does not teach it
+  const hiSample = hiLearnOK(tone, ambiguous, tgt ? tgt.tone : null, range) ? median(wv) : null;
   rememberVoice(wv, dur);
-  return {tone, contour:wv, dur, range, hz, s3, alt, ambiguous, knn, longLow, fallRise, peakFall, fewPitch, feats, vmask};
+  return {tone, contour:wv, dur, range, hz, s3, alt, ambiguous, knn, longLow, fallRise, peakFall, fewPitch, feats, vmask, hiSample};
+}
+function learnHi(sample){
+  hiHist.push(sample); if(hiHist.length>10) hiHist.shift();
+  hiLev = hiStep(hiHist, hiLev);
 }
 // Which syllables teach the Tone 1 height (hiHist): heard as Tone 1 on a Tone 1 card, ambiguous ones too
 // (from v3c). sheet e3nvnqhx (v3h): most Tone 1s were ambiguous and hiHist stayed at 2-3 samples a whole
 // game. The 75th percentile and the 0.3 st step limit keep a stray low one from pulling it down.
-function hiLearnOK(tone, ambiguous, tgtTone){ return tone===1 && tgtTone===1; }
+// v3i7: on a Tone 1 card a level syllable (range ≤ 0.5 st) is learned too, whatever it was heard as (sheet
+// vpf9zupr v3i6: a high first 飞 fixed the height, her later Tone 1s sat lower, were heard as Tone 2 and never
+// learned, so hiN stayed at 3 the whole game).
+function hiLearnOK(tone, ambiguous, tgtTone, range){ return tgtTone===1 && (tone===1 || (range!=null && range<=0.5)); }
 // The tone decision, from the features only, so a copied recognition log can be replayed through it.
 // Besides the tone it says whether the call was a close one (ambiguous) and the runner-up tone (alt).
 const RULE_TH = () => ({flat:cfg.flat, rise2:2.0, rise08:0.8, fall4:-2.0, hiSplit:-2, low3:-5});
@@ -1185,7 +1201,7 @@ function newGame(){
     bird:{lane:2, y:laneY(2), vy:0, anim:null, dashT:0},
     hearts:5, inv:0, score:0, streak:0, best:0, shake:0,
     particles:[], floats:[], clouds:[...Array(14)].map(()=>({x:Math.random()*W, y:20+Math.random()*(GROUND-20), s:0.2+Math.random()*0.8})),   // rising bubbles
-    stats:{1:[0,0],2:[0,0],3:[0,0],4:[0,0]}, t:0, lastHeard:null };
+    stats:{1:[0,0],2:[0,0],3:[0,0],4:[0,0]}, t:0, missed:null };
   resetVoiceData();
   startGameLog();
 }
@@ -1302,8 +1318,10 @@ function lenient2Kind(f){
   if(!f || f.endRel==null) return null;
   return (f.endRel >= 1.0 && f.up >= 1.0 && f.maxPos >= 0.7) ? 'rise' : null;
 }
-// v3i5 cooldown after a missed card: ignore a syllable heard as the same tone as the last judged reading
-// (most likely the missed card read again); nothing judged yet in this game: judge it.
+// Cooldown after a missed card: ignore a syllable that is most likely the missed card read again.
+// v3i7: decided by the missed card itself: ignored only when that card had a judged reading and the last one was
+// heard as this same tone (last: that tone, null if the card was never judged). v3i5/v3i6 compared with the last
+// judged reading of any card (sheet vpf9zupr v3i6: 杯 was ignored because 飞, the card before, was also Tone 1).
 const coolIgnore = (tone, last) => last!=null && tone===last;
 // v3i6 leniency for Tone 4 cards only (with the "beginner leniency" setting): a low voice often turns to creak
 // as a Tone 4 falls, so it is heard as another tone or gives no pitch at all (sheet n2pwmw8c: 5 of 12 Tone 4
@@ -1312,6 +1330,14 @@ const coolIgnore = (tone, last) => last!=null && tone===last;
 // segDur / creakRatio: the whole voiced sound, all its frames. Logged as lenient4:"creak".
 function lenient4Kind(segDur, creakRatio){
   return (segDur >= 150 && creakRatio > 0.6) ? 'creak' : null;
+}
+// v3i7 leniency for Tone 1 cards only (with the "beginner leniency" setting): a very level sound (range ≤ 0.5 st,
+// ends within 0.4 st of its start) not far under the Tone 1 height (start ≥ -4 st; not used while that height is
+// unknown) counts as Tone 1 (sheet vpf9zupr v3i5: 高 read level twice, 2.7 st under her other Tone 1s, heard as
+// Tone 2). Logged as lenient1:"flat".
+function lenient1Kind(range, f){
+  if(!f || range==null || f.endRel==null || f.relStartHi==null) return null;
+  return (range <= 0.5 && Math.abs(f.endRel) <= 0.4 && f.relStartHi >= -4) ? 'flat' : null;
 }
 // Can a card be read right now? Only the current target, once it has lit up, before it is answered.
 function readNow(){ const t=currentTarget(); return !!(t && t.litRem!=null && !t.answered); }
@@ -1333,11 +1359,12 @@ function applyTone(tone, source, info){
   const early = state==='play' && !readNow();
   const card = state==='play' ? (early ? hudTarget() : currentTarget()) : null;
   // Right after a card was missed: the player is often still re-reading the missed card, which would otherwise
-  // count for the next one. v3i5: only a syllable heard as the same tone as the last judged one is ignored then
-  // (logged as ignored:"cooldown", heard:null, tone in cooldownHeard); a different tone is judged as usual.
-  if(state==='play' && game.t < (game.coolUntil||0) && coolIgnore(tone, game.lastHeard)){
+  // count for the next one. Ignored only when heard as the tone the missed card was last judged as (v3i7, see
+  // coolIgnore); logged as ignored:"cooldown", heard:null, tone in cooldownHeard. Anything else is judged as usual.
+  // Returns "ignored" (here and for a wrong early reading) so finishSeg() does not learn from it.
+  if(state==='play' && game.t < (game.coolUntil||0) && coolIgnore(tone, game.missed ? game.missed.lastHeard : null)){
     if(source==='voice') logRec(null, info, 'cooldown', card, false, {cooldownHeard:tone});
-    return;
+    return 'ignored';
   }
   // Beginner leniency: a close call whose runner-up is the card's tone counts as that tone
   let lenient=false, lenient3=false;   // lenient3: false, or which shape fitted ("low" / "v")
@@ -1351,25 +1378,30 @@ function applyTone(tone, source, info){
   let lenient4=false;
   if(!lenient && card && source==='voice' && info && cfg.lenient && card.tone===4 && tone!==4 && !(game.t < (game.coolUntil||0)) &&
      info.segDur!=null) lenient4 = lenient4Kind(info.segDur, info.creakAll) || false;
-  const right = !!card && (tone===card.tone || lenient || lenient3 || lenient2 || lenient4);
+  // Tone 1 card, heard as another tone, but very level and not far under the Tone 1 height (lenient1:"flat")
+  let lenient1=false;
+  if(!lenient && card && source==='voice' && info && cfg.lenient && card.tone===1 && tone!==1) lenient1 = lenient1Kind(info.range, info.feats) || false;
+  const right = !!card && (tone===card.tone || lenient || lenient3 || lenient2 || lenient4 || lenient1);
   // Read early and wrong: not judged, not scored, the fish does not move; the bar shows the same orange
   // "Try again" as a wrong answer in range. Logged with early:true, ignored:"early" (heard:null so it is not
   // counted as a decided syllable; the tone heard is kept as earlyHeard).
   if(early && !right){
     if(source==='voice') logRec(null, info, 'early', card, false, {early:true, earlyHeard:tone});
     game.hud={kind:'bad', t0:game.t, until:game.t+0.8};
-    return;
+    return 'ignored';
   }
   // (read early and right: counted like an answer in range, logged with early:true)
+  // The tone this card's reading was judged as (before leniency), for the cooldown if the card is then missed.
   // (a "no pitch" syllable counted by the Tone 4 creak leniency, source "creak", heard no tone: not remembered)
-  if(state==='play' && source!=='creak') game.lastHeard=tone;   // the tone this reading was judged as (before leniency), for the cooldown
+  if(state==='play' && card && source!=='creak') card.lastHeard=tone;
   if(source==='voice' && state==='play')   // recognition log only (does not change the result)
-    logRec(tone, info, null, card, !!(lenient || lenient3 || lenient2 || lenient4), Object.assign({}, lenient3 ? {lenient3} : null, lenient2 ? {lenient2} : null,
+    logRec(tone, info, null, card, !!(lenient || lenient3 || lenient2 || lenient4 || lenient1), Object.assign({}, lenient3 ? {lenient3} : null, lenient2 ? {lenient2} : null, lenient1 ? {lenient1} : null,
            lenient4 ? {lenient4, creakRatio:r2(info.creakAll), segDur:Math.round(info.segDur)} : null, early ? {early:true} : null));
   if(lenient) tone=info.alt;
   if(lenient3) tone=3;
   if(lenient2) tone=2;
   if(lenient4) tone=4;
+  if(lenient1) tone=1;
   lastDet={tone, source, info}; renderDet();
   if(state!=='play') return;
 
@@ -1445,7 +1477,7 @@ function update(dt){
   if(tgtNow!==g.targetRef){
     // the fish reached a card that was never answered (missed): "Next word" on the bar, nothing judged for a moment
     const lost=g.targetRef;
-    if(lost && !lost.answered){ g.coolUntil=g.t+MISS_COOL_S; g.hud={kind:'miss', t0:g.t, until:g.t+MISS_COOL_S}; }
+    if(lost && !lost.answered){ g.coolUntil=g.t+MISS_COOL_S; g.hud={kind:'miss', t0:g.t, until:g.t+MISS_COOL_S}; g.missed=lost; }
     g.targetRef=tgtNow; if(tgtNow) replanFrom(tgtNow);
   }
   // The target card "lights up" once it is fully on screen: that is the moment to read it
