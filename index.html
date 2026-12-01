@@ -372,7 +372,10 @@ const CF = '"PingFang SC","Microsoft YaHei","Noto Sans SC","Apple SD Gothic Neo"
 // v3i4 = v3i3 + every game (new game, restart, play again, tutorial) starts with an empty voice range
 //       (voiceHist), Tone 1 height (hiHist / hiLevel) and tone samples (toneBank): each game learns the
 //       player's voice again (sheet 2icet3ri: two players took turns on one phone and the data carried over)
-const APP_VERSION = "v3i4";
+// v3i5 = v3i4 + in the 0.8 s after a missed card only a syllable heard as the same tone as the last judged
+//       reading is ignored (a different tone is judged); the Tone 1 height may rise 0.6 st per sample (falls
+//       0.3 as before); Tone 2 cards: a clear rise counts as Tone 2 (lenient2:"rise")
+const APP_VERSION = "v3i5";
 // Where the recognition log of each game is sent (Google Apps Script web app URL, ends in /exec).
 // While it is not an https:// address nothing is sent.
 const LOG_URL = "https://script.google.com/macros/s/AKfycbyf8HQvV4mMb5x-WWOCm2TqMXNlyHWIBGnKH30d9ozhTLjKRKvAMhAzcTMeck7MnibRPw/exec";
@@ -751,7 +754,7 @@ const hiHist=[]; let hiLev=null;
 function hiStep(hist, prev){
   if(hist.length<2) return null;
   const t=pct(hist,0.75);
-  return prev==null ? t : prev + Math.max(-0.3, Math.min(0.3, t-prev));
+  return prev==null ? t : prev + Math.max(-0.3, Math.min(0.6, t-prev));   // v3i5: up 0.6 st, down 0.3 st per sample
 }
 const hiLevel = () => hiLev;
 // Personal tone samples: syllables heard as the card's tone without doubt, last 8 per tone. When the rules
@@ -1169,7 +1172,7 @@ function newGame(){
     bird:{lane:2, y:laneY(2), vy:0, anim:null, dashT:0},
     hearts:5, inv:0, score:0, streak:0, best:0, shake:0,
     particles:[], floats:[], clouds:[...Array(14)].map(()=>({x:Math.random()*W, y:20+Math.random()*(GROUND-20), s:0.2+Math.random()*0.8})),   // rising bubbles
-    stats:{1:[0,0],2:[0,0],3:[0,0],4:[0,0]}, t:0 };
+    stats:{1:[0,0],2:[0,0],3:[0,0],4:[0,0]}, t:0, lastHeard:null };
   resetVoiceData();
   startGameLog();
 }
@@ -1279,6 +1282,16 @@ function lenient3Kind(f){
   return null;
 }
 const lenient3OK = f => lenient3Kind(f)!=null;
+// v3i5 leniency for Tone 2 cards only (with the "beginner leniency" setting): a syllable heard as another tone
+// still counts as Tone 2 when it clearly rises: ends 1.0+ st above its start, rises 1.0+ st, peak in the last
+// 30%. The original call stays in the log (heard) with lenient2:"rise".
+function lenient2Kind(f){
+  if(!f || f.endRel==null) return null;
+  return (f.endRel >= 1.0 && f.up >= 1.0 && f.maxPos >= 0.7) ? 'rise' : null;
+}
+// v3i5 cooldown after a missed card: ignore a syllable heard as the same tone as the last judged reading
+// (most likely the missed card read again); nothing judged yet in this game: judge it.
+const coolIgnore = (tone, last) => last!=null && tone===last;
 // Can a card be read right now? Only the current target, once it has lit up, before it is answered.
 function readNow(){ const t=currentTarget(); return !!(t && t.litRem!=null && !t.answered); }
 
@@ -1298,9 +1311,10 @@ function applyTone(tone, source, info){
   // ("Next:": the next card is not lit yet, or the current one was already answered).
   const early = state==='play' && !readNow();
   const card = state==='play' ? (early ? hudTarget() : currentTarget()) : null;
-  // Right after a card was missed: nothing is judged (the player is often still re-reading the missed card,
-  // which would otherwise count for the next one). Logged as ignored:"cooldown" (heard:null, tone in cooldownHeard).
-  if(state==='play' && game.t < (game.coolUntil||0)){
+  // Right after a card was missed: the player is often still re-reading the missed card, which would otherwise
+  // count for the next one. v3i5: only a syllable heard as the same tone as the last judged one is ignored then
+  // (logged as ignored:"cooldown", heard:null, tone in cooldownHeard); a different tone is judged as usual.
+  if(state==='play' && game.t < (game.coolUntil||0) && coolIgnore(tone, game.lastHeard)){
     if(source==='voice') logRec(null, info, 'cooldown', card, false, {cooldownHeard:tone});
     return;
   }
@@ -1309,7 +1323,10 @@ function applyTone(tone, source, info){
   if(card && source==='voice' && info && info.ambiguous && cfg.lenient && card.tone===info.alt) lenient=true;
   // Tone 3 card, heard as another tone, but a half Tone 3 sitting low or a full V: counts as Tone 3
   if(!lenient && card && source==='voice' && info && cfg.lenient && card.tone===3 && tone!==3) lenient3 = lenient3Kind(info.feats) || false;
-  const right = !!card && (tone===card.tone || lenient || lenient3);
+  // Tone 2 card, heard as another tone, but a clear rise: counts as Tone 2 (lenient2:"rise")
+  let lenient2=false;
+  if(!lenient && card && source==='voice' && info && cfg.lenient && card.tone===2 && tone!==2) lenient2 = lenient2Kind(info.feats) || false;
+  const right = !!card && (tone===card.tone || lenient || lenient3 || lenient2);
   // Read early and wrong: not judged, not scored, the fish does not move; the bar shows the same orange
   // "Try again" as a wrong answer in range. Logged with early:true, ignored:"early" (heard:null so it is not
   // counted as a decided syllable; the tone heard is kept as earlyHeard).
@@ -1319,10 +1336,12 @@ function applyTone(tone, source, info){
     return;
   }
   // (read early and right: counted like an answer in range, logged with early:true)
+  if(state==='play') game.lastHeard=tone;   // the tone this reading was judged as (before leniency), for the cooldown
   if(source==='voice' && state==='play')   // recognition log only (does not change the result)
-    logRec(tone, info, null, card, !!(lenient || lenient3), Object.assign({}, lenient3 ? {lenient3} : null, early ? {early:true} : null));
+    logRec(tone, info, null, card, !!(lenient || lenient3 || lenient2), Object.assign({}, lenient3 ? {lenient3} : null, lenient2 ? {lenient2} : null, early ? {early:true} : null));
   if(lenient) tone=info.alt;
   if(lenient3) tone=3;
+  if(lenient2) tone=2;
   lastDet={tone, source, info}; renderDet();
   if(state!=='play') return;
 
