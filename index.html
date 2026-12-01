@@ -382,7 +382,9 @@ const CF = '"PingFang SC","Microsoft YaHei","Noto Sans SC","Apple SD Gothic Neo"
 //       ignored (cooldown, early); the cooldown ignores only a repeat of the tone the missed card itself was last
 //       judged as; Tone 1 cards: a very level sound not far under the Tone 1 height counts as Tone 1
 //       (lenient1:"flat")
-const APP_VERSION = "v3i7";
+// v3i8 = v3i7 + Tone 4 cards: a short quick fall counts as Tone 4 (lenient4:"fall"); Tone 2 cards: heard as
+//       Tone 3 but dipping first and rising at the end counts as Tone 2 (lenient2:"dip"); not in the cooldown
+const APP_VERSION = "v3i8";
 // Where the recognition log of each game is sent (Google Apps Script web app URL, ends in /exec).
 // While it is not an https:// address nothing is sent.
 const LOG_URL = "https://script.google.com/macros/s/AKfycbyf8HQvV4mMb5x-WWOCm2TqMXNlyHWIBGnKH30d9ozhTLjKRKvAMhAzcTMeck7MnibRPw/exec";
@@ -1328,6 +1330,23 @@ const coolIgnore = (tone, last) => last!=null && tone===last;
 // cards "no pitch", 3 heard as Tone 3; his clear Tone 4s fall 5-9 st, his Tone 3s have almost no creak).
 // Counts as Tone 4 when the sound lasted 150+ ms and over 60% of its voiced frames had no pitch (creak).
 // segDur / creakRatio: the whole voiced sound, all its frames. Logged as lenient4:"creak".
+// v3i8 leniency for Tone 4 cards only: a short, shallow but quick fall counts as Tone 4 (lenient4:"fall"):
+// peak in the first 30%, low point in the second half, rises at most 0.3 st after it, falls 0.6+ st at 0.5+ st per
+// 100 ms. The start height is not looked at. (sheet vpf9zupr: her Tone 4s are 100-250 ms and fall 1-2 st; 看·四·大
+// were heard as Tone 1 / 3.) Not in the cooldown after a miss.
+function lenient4FallKind(f, dur){
+  if(!f || !dur) return null;
+  return (f.maxPos <= 0.3 && f.minPos >= 0.5 && f.up <= 0.3 && f.down >= 0.6 && f.down / dur * 100 >= 0.5) ? 'fall' : null;
+}
+// v3i8 leniency for Tone 2 cards only: heard as Tone 3, but the last 30% of the contour rises, it rises 0.6+ st and
+// ends at most 1.0 st under its start (lenient2:"dip"): an r-/m-/l- initial makes a Tone 2 dip first, then rise,
+// often not back to its (highest) start (sheet vpf9zupr 人·红, e3nvnqhx 门, decided by fallRise). Not in the
+// cooldown after a miss.
+function lenient2DipKind(f, contour){
+  if(!f || !contour || contour.length < 4 || f.endRel == null) return null;
+  const n = contour.length, i0 = Math.floor(0.7 * (n - 1));
+  return (contour[n-1] - contour[i0] > 0 && f.up >= 0.6 && f.endRel >= -1.0) ? 'dip' : null;
+}
 function lenient4Kind(segDur, creakRatio){
   return (segDur >= 150 && creakRatio > 0.6) ? 'creak' : null;
 }
@@ -1374,10 +1393,17 @@ function applyTone(tone, source, info){
   // Tone 2 card, heard as another tone, but a clear rise: counts as Tone 2 (lenient2:"rise")
   let lenient2=false;
   if(!lenient && card && source==='voice' && info && cfg.lenient && card.tone===2 && tone!==2) lenient2 = lenient2Kind(info.feats) || false;
+  const inCool = state==='play' && game.t < (game.coolUntil||0);
+  // Tone 2 card, heard as Tone 3, dips first then rises (v3i8, lenient2:"dip"); not in the cooldown after a miss
+  if(!lenient && !lenient2 && card && source==='voice' && info && cfg.lenient && card.tone===2 && tone===3 && !inCool)
+    lenient2 = lenient2DipKind(info.feats, info.contour) || false;
   // Tone 4 card, heard as another tone, but mostly creak (v3i6, lenient4:"creak"); not in the cooldown after a miss
   let lenient4=false;
   if(!lenient && card && source==='voice' && info && cfg.lenient && card.tone===4 && tone!==4 && !(game.t < (game.coolUntil||0)) &&
      info.segDur!=null) lenient4 = lenient4Kind(info.segDur, info.creakAll) || false;
+  // Tone 4 card, heard as another tone, a short quick fall (v3i8, lenient4:"fall"); not in the cooldown after a miss
+  if(!lenient && !lenient4 && card && source==='voice' && info && cfg.lenient && card.tone===4 && tone!==4 && !inCool)
+    lenient4 = lenient4FallKind(info.feats, info.dur) || false;
   // Tone 1 card, heard as another tone, but very level and not far under the Tone 1 height (lenient1:"flat")
   let lenient1=false;
   if(!lenient && card && source==='voice' && info && cfg.lenient && card.tone===1 && tone!==1) lenient1 = lenient1Kind(info.range, info.feats) || false;
@@ -1396,7 +1422,7 @@ function applyTone(tone, source, info){
   if(state==='play' && card && source!=='creak') card.lastHeard=tone;
   if(source==='voice' && state==='play')   // recognition log only (does not change the result)
     logRec(tone, info, null, card, !!(lenient || lenient3 || lenient2 || lenient4 || lenient1), Object.assign({}, lenient3 ? {lenient3} : null, lenient2 ? {lenient2} : null, lenient1 ? {lenient1} : null,
-           lenient4 ? {lenient4, creakRatio:r2(info.creakAll), segDur:Math.round(info.segDur)} : null, early ? {early:true} : null));
+           lenient4==='creak' ? {lenient4, creakRatio:r2(info.creakAll), segDur:Math.round(info.segDur)} : lenient4 ? {lenient4} : null, early ? {early:true} : null));
   if(lenient) tone=info.alt;
   if(lenient3) tone=3;
   if(lenient2) tone=2;
