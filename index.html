@@ -375,7 +375,9 @@ const CF = '"PingFang SC","Microsoft YaHei","Noto Sans SC","Apple SD Gothic Neo"
 // v3i5 = v3i4 + in the 0.8 s after a missed card only a syllable heard as the same tone as the last judged
 //       reading is ignored (a different tone is judged); the Tone 1 height may rise 0.6 st per sample (falls
 //       0.3 as before); Tone 2 cards: a clear rise counts as Tone 2 (lenient2:"rise")
-const APP_VERSION = "v3i5";
+// v3i6 = v3i5 + Tone 4 cards: a sound of 150+ ms that is mostly creak (over 60% of its voiced frames without a
+//       pitch) counts as Tone 4, also when it gave no pitch at all (lenient4:"creak")
+const APP_VERSION = "v3i6";
 // Where the recognition log of each game is sent (Google Apps Script web app URL, ends in /exec).
 // While it is not an https:// address nothing is sent.
 const LOG_URL = "https://script.google.com/macros/s/AKfycbyf8HQvV4mMb5x-WWOCm2TqMXNlyHWIBGnKH30d9ozhTLjKRKvAMhAzcTMeck7MnibRPw/exec";
@@ -617,7 +619,8 @@ function logRec(heard, info, ignored, tgt, lenient, extra){
 function uploadGame(reason){
   if(!sendLogs){ gameLog=[]; return false; }
   if(!gameLog.length) return false;
-  const decided = gameLog.filter(e=>e.want && e.heard!=null);
+  // (v3i6: a "no pitch" syllable counted right by the Tone 4 creak leniency is a decided syllable too)
+  const decided = gameLog.filter(e=>e.want && (e.heard!=null || e.lenient4));
   const ending = reason==='over' || reason==='restart' || reason==='menu';
   if(gamePart===1 && decided.length < 5){ if(ending) gameLog=[]; return false; }   // kept while the game goes on
   const log=gameLog; gameLog=[];
@@ -667,6 +670,9 @@ function finishSeg(){
   seg.active=false;
   const r=classify(seg.pts);
   if(r){
+    // whole voiced sound (all frames, pitched or not), for the Tone 4 creak leniency (v3i6)
+    const all=seg.pts; r.segDur = all[all.length-1].t - all[0].t + 16;
+    r.creakAll = all.filter(p=>p.st==null).length / all.length;
     lastContour=r;
     const c = state==='play' ? (readNow() ? currentTarget() : hudTarget()) : null;   // the card being read (plot only)
     lastRefTone = c ? c.tone : null;
@@ -682,9 +688,13 @@ function logNoReaction(pts){
   if(state!=='play' || !pts.length) return;
   const dur=pts[pts.length-1].t-pts[0].t+16;
   if(dur<120) return;
-  if(!(game.t < (game.coolUntil||0))) game.hud={kind:'bad', t0:game.t, until:game.t+0.8};   // (keeps "Next word" right after a miss)
   const tgt = readNow() ? currentTarget() : hudTarget();   // the card being read (or previewed)
   const P=pts.filter(p=>p.st!=null), hi=hiLevel();
+  // v3i6 Tone 4 creak leniency: on a Tone 4 card (not in the cooldown after a miss) a mostly creaky sound
+  // counts as Tone 4. Logged as usual ("no pitch") plus lenient:true, lenient4:"creak", creakRatio.
+  const creakRatio=(pts.length-P.length)/pts.length, inCool = game.t < (game.coolUntil||0);
+  const len4 = !!(tgt && cfg.lenient && tgt.tone===4 && !inCool && lenient4Kind(dur, creakRatio));
+  if(!len4 && !inCool) game.hud={kind:'bad', t0:game.t, until:game.t+0.8};   // (keeps "Next word" right after a miss)
   const stMean = P.length ? mean(P.map(p=>p.st)) : null;
   const e={ t:new Date().toISOString().slice(11,19), want:tgt?tgt.tone:null, word:tgt?tgt.word[0]:null, heard:null,
             ignored:'nopitch', dur:Math.round(dur), frames:pts.length, pitched:P.length,
@@ -692,7 +702,10 @@ function logNoReaction(pts){
             hzPitched: P.length ? Math.round(mean(P.map(p=>55*Math.pow(2, p.st/12)))*10)/10 : null,
             relHi: stMean!=null && hi!=null ? r2(stMean-hi) : null,
             rmsMean: Math.round(mean(pts.map(p=>p.rms ?? 0))*10000)/10000 };
+  if(len4) Object.assign(e, {lenient:true, lenient4:'creak', creakRatio:r2(creakRatio)}, readNow() ? null : {early:true});
   pushLog(e);
+  // counted like a Tone 4 read right (green "Correct!", the fish moves; read early: for the previewed card)
+  if(len4) applyTone(4, 'creak', {dur, range:0});
 }
 
 /* ---------- Tone classification from pitch-contour shape ---------- */
@@ -1292,6 +1305,14 @@ function lenient2Kind(f){
 // v3i5 cooldown after a missed card: ignore a syllable heard as the same tone as the last judged reading
 // (most likely the missed card read again); nothing judged yet in this game: judge it.
 const coolIgnore = (tone, last) => last!=null && tone===last;
+// v3i6 leniency for Tone 4 cards only (with the "beginner leniency" setting): a low voice often turns to creak
+// as a Tone 4 falls, so it is heard as another tone or gives no pitch at all (sheet n2pwmw8c: 5 of 12 Tone 4
+// cards "no pitch", 3 heard as Tone 3; his clear Tone 4s fall 5-9 st, his Tone 3s have almost no creak).
+// Counts as Tone 4 when the sound lasted 150+ ms and over 60% of its voiced frames had no pitch (creak).
+// segDur / creakRatio: the whole voiced sound, all its frames. Logged as lenient4:"creak".
+function lenient4Kind(segDur, creakRatio){
+  return (segDur >= 150 && creakRatio > 0.6) ? 'creak' : null;
+}
 // Can a card be read right now? Only the current target, once it has lit up, before it is answered.
 function readNow(){ const t=currentTarget(); return !!(t && t.litRem!=null && !t.answered); }
 
@@ -1326,7 +1347,11 @@ function applyTone(tone, source, info){
   // Tone 2 card, heard as another tone, but a clear rise: counts as Tone 2 (lenient2:"rise")
   let lenient2=false;
   if(!lenient && card && source==='voice' && info && cfg.lenient && card.tone===2 && tone!==2) lenient2 = lenient2Kind(info.feats) || false;
-  const right = !!card && (tone===card.tone || lenient || lenient3 || lenient2);
+  // Tone 4 card, heard as another tone, but mostly creak (v3i6, lenient4:"creak"); not in the cooldown after a miss
+  let lenient4=false;
+  if(!lenient && card && source==='voice' && info && cfg.lenient && card.tone===4 && tone!==4 && !(game.t < (game.coolUntil||0)) &&
+     info.segDur!=null) lenient4 = lenient4Kind(info.segDur, info.creakAll) || false;
+  const right = !!card && (tone===card.tone || lenient || lenient3 || lenient2 || lenient4);
   // Read early and wrong: not judged, not scored, the fish does not move; the bar shows the same orange
   // "Try again" as a wrong answer in range. Logged with early:true, ignored:"early" (heard:null so it is not
   // counted as a decided syllable; the tone heard is kept as earlyHeard).
@@ -1336,12 +1361,15 @@ function applyTone(tone, source, info){
     return;
   }
   // (read early and right: counted like an answer in range, logged with early:true)
-  if(state==='play') game.lastHeard=tone;   // the tone this reading was judged as (before leniency), for the cooldown
+  // (a "no pitch" syllable counted by the Tone 4 creak leniency, source "creak", heard no tone: not remembered)
+  if(state==='play' && source!=='creak') game.lastHeard=tone;   // the tone this reading was judged as (before leniency), for the cooldown
   if(source==='voice' && state==='play')   // recognition log only (does not change the result)
-    logRec(tone, info, null, card, !!(lenient || lenient3 || lenient2), Object.assign({}, lenient3 ? {lenient3} : null, lenient2 ? {lenient2} : null, early ? {early:true} : null));
+    logRec(tone, info, null, card, !!(lenient || lenient3 || lenient2 || lenient4), Object.assign({}, lenient3 ? {lenient3} : null, lenient2 ? {lenient2} : null,
+           lenient4 ? {lenient4, creakRatio:r2(info.creakAll), segDur:Math.round(info.segDur)} : null, early ? {early:true} : null));
   if(lenient) tone=info.alt;
   if(lenient3) tone=3;
   if(lenient2) tone=2;
+  if(lenient4) tone=4;
   lastDet={tone, source, info}; renderDet();
   if(state!=='play') return;
 
